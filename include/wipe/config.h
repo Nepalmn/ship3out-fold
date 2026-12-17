@@ -11,6 +11,7 @@
 #define SCALE_DEFAULT 2
 #define SCALE_MAX 4
 #define SCALE_RECORDED_MAX 8
+#define CLASSIC_SCALE_MAX 16
 #define R_SCALE_MAX 32
 
 /* The browser compositor owns swap timing; a canvas cannot opt out. */
@@ -19,6 +20,19 @@
 #else
 #define R_VSYNC_REQUIRED 0
 #endif
+
+static inline unsigned classic_scale(unsigned resolution)
+{
+    return resolution ? resolution : 1;
+}
+
+/* Don't wrap from native straight to the most expensive software raster. */
+static inline unsigned classic_step_resolution(unsigned resolution, int direction)
+{
+    const unsigned scale = classic_scale(resolution);
+    if (direction < 0) return scale > 1 ? scale - 1 : 1;
+    return scale < CLASSIC_SCALE_MAX ? scale + 1 : CLASSIC_SCALE_MAX;
+}
 
 /* A box resolve keeps the requested output scale. The caller has already
  * checked that at least a 2x2 box fits the internal raster. */
@@ -122,9 +136,8 @@ typedef struct {
     AspectMode aspect;
     bool vsync, input_lag_original;
     unsigned draw_distance; /* SCENE_DRAW_ORIGINAL or SCENE_DRAW_ALL */
-    /* R only */
-    unsigned resolution;    /* 0 auto, or render scale relative to 512x384 */
-    unsigned box;           /* 0 off, or box-filtered output scale */
+    unsigned resolution;    /* Classic: native multiple (0 = 1x); R: 512x384 multiple (0 = auto) */
+    unsigned box;           /* R only: 0 off, or box-filtered output scale */
 } VideoProfile;
 
 /* Only named presets have fixed values; Custom belongs to each renderer. */

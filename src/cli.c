@@ -61,6 +61,7 @@ static const Option options[] = {
     {GRAPHICS, FULLSCREEN, "fullscreen", NULL, "Start fullscreen", 'f', true},
     {GRAPHICS, WINDOWED, "windowed", NULL, "Start windowed", 'w', true},
     SET(GRAPHICS, "window-scale", "1..4", "Window size in multiples of 512x384"),
+    SET(GRAPHICS, "c-resolution", "1x..16x", "Classic internal resolution (1x is native)"),
     OPT(GRAPHICS, REMASTERED, "resolution", "auto|1x..32x", "Remastered internal resolution"),
     OPT(GRAPHICS, REMASTERED, "downsample", "off|1x..32x", "Remastered output scale after box filtering"),
     OPT(GRAPHICS, VIDEO, "draw-distance", "original|full", "Classic and Remastered track visibility"),
@@ -292,11 +293,13 @@ static bool valid_operand(const Option *o, const char *v)
 {
     const char *spec = o->value;
     if (o->kind == TURBO || o->kind == SKIP) spec = BOOL;
-    if (!strcmp(o->name, "resolution") || !strcmp(o->name, "downsample")) {
+    const bool classic = !strcmp(o->name, "c-resolution");
+    if (classic || !strcmp(o->name, "resolution") || !strcmp(o->name, "downsample")) {
         const bool box = !strcmp(o->name, "downsample");
-        if (!strcmp(v, box ? "off" : "auto")) return true;
+        if (!classic && !strcmp(v, box ? "off" : "auto")) return true;
         unsigned long scale;
-        return *v != '0' && decimal(&v, &scale) && !strcmp(v, "x") && scale <= R_SCALE_MAX;
+        return *v != '0' && decimal(&v, &scale) && !strcmp(v, "x") &&
+               scale <= (classic ? CLASSIC_SCALE_MAX : R_SCALE_MAX);
     }
     if (!strcmp(o->name, "window-scale")) return v[0] >= '1' && v[0] <= '0' + SCALE_MAX && !v[1];
     if (!strcmp(o->name, "sim-rate")) return true; /* Parsed as stock|Nx below. */

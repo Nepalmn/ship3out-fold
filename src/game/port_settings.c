@@ -291,8 +291,11 @@ static bool row_visible(const ShipGame *game, ShipSettingsPage section, unsigned
     if (row == FPS || row == VSYNC) {
         if (!(values->flags & LINK_SETTINGS_SIM_RATE) && !values->r_box_limit) return false;
     } else if (row == RESOLUTION || row == BOX) {
-        if (values->video_preset ? !(values->flags & LINK_SETTINGS_R_PROJECTION) : !values->draw_distance)
-            return false;
+        if (!values->video_preset) return values->draw_distance != 0;
+        /* Classic recordings from before this option have zero resolution.
+         * Keep their old row order and leave Legacy unchanged. */
+        if (!(values->flags & LINK_SETTINGS_R_PROJECTION))
+            return row == RESOLUTION && values->draw_distance && values->r_resolution;
     } else if (row == DISTANCE && !values->draw_distance) return false;
     if (section == SHIP_SETTINGS_GAME && values->video_preset && (row == SIM_RATE || row == INPUT_LAG)) return false;
     if (row == INPUT_LAG && !(values->flags & LINK_SETTINGS_INPUT_LAG)) return false;
@@ -865,6 +868,12 @@ ShipSettingsAction ship_port_settings_input(ShipGame *game, ShipSettingsPage sec
         case MUSIC: values->flags ^= LINK_SETTINGS_MUSIC; break;
         case DITHER: values->dither = (values->dither + COLOUR_TRUE + 1 + direction) % (COLOUR_TRUE + 1); break;
         case RESOLUTION: {
+            if (values->video_preset && !(values->flags & LINK_SETTINGS_R_PROJECTION)) {
+                const unsigned scale = classic_step_resolution(values->r_resolution, direction);
+                if (scale == values->r_resolution) return action;
+                values->r_resolution = scale;
+                break;
+            }
             if (values->r_box_limit && values->r_box > values->r_box_limit / 2) return action;
             values->r_resolution = r_step_resolution(values->r_resolution, values->r_box, values->r_box_limit, direction);
             break;

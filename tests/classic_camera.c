@@ -11,6 +11,31 @@
 #include "classic_wake.inc"
 #include "classic_instruments.inc"
 
+static void test_scaled_raster(void)
+{
+    /* Offset the display onto the second page. A shaded right triangle
+     * crosses the middle of native pixel (2,1); a sprite adds blue over
+     * both sides. The native feedback page remains a single sample. */
+    static uint16_t page[VRAM_W*VRAM_H];
+    uint16_t scaled[64*64];
+    uint8_t rgb[64*64*3];
+    const uint32_t commands[] = {
+        0xe3000000, 0xe407ffff, 0xe5000000 | (256<<11) | 8,
+        0x60000000, 0, 0x00040004,
+        0x30000000, 0, 128, 4, 128<<8, 4<<16,
+        0xe1000020, 0x6a400000, 0x00010002,
+    };
+    classic_raster_begin(page,COLOUR_TRUE);
+    classic_raster_scale(scaled,rgb,8,256,4,4,16);
+    classic_raster_words(commands,sizeof commands/sizeof *commands);
+    classic_raster_rgb(rgb,64*3,8,256,4,4);
+    const uint8_t *inside=rgb+3*(24*64+39);
+    const uint8_t *outside=inside+3;
+    assert(inside[0]==78 && inside[1]==48 && inside[2]==64);
+    assert(!outside[0] && !outside[1] && outside[2]==64);
+    assert(page[257*VRAM_W+10]==(8 | 4<<5 | 8<<10));
+}
+
 static void test_full_effects(void)
 {
     static DecodedScene scene;
@@ -605,5 +630,6 @@ int main(void)
     gpu_copy_vram(after);
     assert(memcmp(before,after,sizeof before) == 0);
     scene_free(&decoded);
+    test_scaled_raster();
     puts("Classic strip: eight distinct substep projections; live eye overrides PAL pair");
 }

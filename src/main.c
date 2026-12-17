@@ -382,6 +382,19 @@ static void phase_report(void)
 typedef struct MachineThread MachineThread;
 
 typedef struct {
+    ClassicPresent *renderer;
+    const DecodedScene *scene;
+    uint8_t *native;
+    size_t native_cap;
+    uint64_t motion, texture, epoch;
+    uint32_t serial, width, height;
+    unsigned scale, requested;
+    double blend;
+    ColourMode color;
+    bool pal, dirty;
+} ClassicCache;
+
+typedef struct {
     const char *name;
     MachineKind kind;
     pid_t       pid;
@@ -434,7 +447,8 @@ typedef struct {
     int         tex_w, tex_h;
     uint32_t    tex_display;   /* nonzero only for a reusable Classic race page */
     uint64_t    hash;          /* computed only for explicit picture verification */
-    bool        hash_valid, classic_rgb;
+    bool        hash_valid;
+    ClassicCache *classic_rgb; /* Rendered RGB; LinkFrame dimensions stay native. */
     RateRing    frames, physics;
     uint8_t    *semantic;      /* the frame's semantic samples, last.semantic_bytes long */
     int16_t    *pcm[SRC_COUNT]; /* the frame's sound per source, as the link sent it */
@@ -893,13 +907,32 @@ static bool start_machine(Machine *m, const char *exe, const Config *cfg, bool q
     return false;
 }
 
+/* Scaled pixels are for presentation only. Read the native feedback page
+ * before another scene can draw over it, and only for explicit checks. */
+static const uint8_t *native_picture(const Machine *m)
+{
+    ClassicCache *cache = m->classic_rgb;
+    if (!cache || cache->scale == 1) return m->rgb;
+    const size_t bytes = (size_t)cache->width * cache->height * 3;
+    if (cache->native_cap < bytes) {
+        uint8_t *native = realloc(cache->native, bytes);
+        if (!native) return NULL;
+        cache->native = native;
+        cache->native_cap = bytes;
+    }
+    classic_present_native(cache->scene, cache->color, cache->native, cache->width, cache->height);
+    return cache->native;
+}
+
 static bool verification_hash(Machine *m)
 {
     if (m->hash_valid) return true;
     if (m->last.picture == LINK_PICTURE_HASH) {
         m->hash = (uint64_t)m->last.hash_hi << 32 | m->last.hash_lo;
     } else if (m->last.picture == LINK_PICTURE_RGB || m->classic_rgb) {
-        m->hash = link_picture_hash(m->rgb, (size_t)m->last.width * m->last.height * 3);
+        const uint8_t *rgb = native_picture(m);
+        if (!rgb) return false;
+        m->hash = link_picture_hash(rgb, (size_t)m->last.width * m->last.height * 3);
     } else {
         LinkAsk ask = {.scene_picture = LINK_PICTURE_CHECKPOINT};
         if (!io_full(m, &ask, sizeof ask, true) || !io_full(m, &m->hash, sizeof m->hash, false)) return false;
@@ -1100,6 +1133,8 @@ static void clear_sound(Machine *machines, int count)
 
 static bool receive_rgb(Machine *m, size_t bytes)
 {
+    if (bytes && m->classic_rgb) m->classic_rgb->serial = 0;
+    m->classic_rgb = NULL;
     if (bytes > m->rgb_cap) {
         uint8_t *p = realloc(m->rgb, bytes);
         if (!p) return false;
@@ -1153,7 +1188,6 @@ static bool receive(Machine *m, Route route, const Demo *playback, bool display_
     if (m->last.width > LINK_MAX_W || m->last.height > LINK_MAX_H ||
         m->last.picture > LINK_PICTURE_NONE) return false;
     m->hash_valid = false;
-    m->classic_rgb = false;
     if (m->last.frame != previous_frame || m->last.physics_steps) {
         const uint64_t now = SDL_GetTicksNS();
         if (m->last.frame != previous_frame) rate_push(&m->frames, now);
@@ -1450,7 +1484,8 @@ static bool upload_picture(SDL_Texture *texture, const uint8_t *rgb, int w, int 
 static bool draw(SDL_Renderer *renderer, Machine *m, SDL_FRect cell, AspectMode aspect,
                  MenuTouchPicture *touch, bool upload, uint32_t display)
 {
-    int w = (int)m->last.width, h = (int)m->last.height;
+    const unsigned scale = m->classic_rgb ? m->classic_rgb->scale : 1;
+    const int w = (int)(m->last.width * scale), h = (int)(m->last.height * scale);
     if (!w || !h || !m->rgb) return false;
     if (!m->texture || w != m->tex_w || h != m->tex_h) {
         if (m->texture) SDL_DestroyTexture(m->texture);
@@ -1473,8 +1508,8 @@ static bool draw(SDL_Renderer *renderer, Machine *m, SDL_FRect cell, AspectMode 
                         cell, cell, &m->last, false)) return false;
     if (m->kind == MACHINE_G) {
         SDL_FRect layout = cell;
-        layout.x += SDL_clamp(m->last.screen_offset[0], -16, 16) * cell.w / w;
-        layout.y += SDL_clamp(m->last.screen_offset[1], -16, 16) * cell.h / h;
+        layout.x += SDL_clamp(m->last.screen_offset[0], -16, 16) * cell.w / m->last.width;
+        layout.y += SDL_clamp(m->last.screen_offset[1], -16, 16) * cell.h / m->last.height;
         menu_ink_draw(&classic_menu, renderer, m->texture, cell, layout, &m->last, m->menu);
         if (touch) menu_touch_picture(touch, cell, layout, &m->last, m->menu);
     }
@@ -1548,14 +1583,20 @@ static bool write_ppm(const char *path, const Machine *m)
     return fclose(f) == 0 && ok;
 }
 
+static bool write_rgb_shot(const char *path, const Machine *m)
+{
+    if (!m->classic_rgb && m->last.picture != LINK_PICTURE_RGB) return false;
+    const unsigned scale = m->classic_rgb ? m->classic_rgb->scale : 1;
+    return ship_shot_png(path, m->last.width * scale, m->last.height * scale, 3, m->rgb);
+}
+
 static bool write_shot(const char *dir, const Machine *m, const char *name)
 {
     char path[1024];
     int len = snprintf(path, sizeof path, "%s/%s-%u.png", dir, name, m->last.frame);
     if (len >= 0 && len < (int)sizeof path && SDL_CreateDirectory(dir) &&
         ((m->kind == MACHINE_G && menu_ink_shot(&classic_menu, path, m->last.frame)) ||
-         ((m->last.picture == LINK_PICTURE_RGB || m->classic_rgb) &&
-          ship_shot_png(path, m->last.width, m->last.height, 3, m->rgb)))) return true;
+         write_rgb_shot(path, m))) return true;
     log_printf(stderr, LOG_DIFFERENCE, "cannot write %s/%s-%u.png\n", dir, name, m->last.frame);
     return false;
 }
@@ -1605,36 +1646,40 @@ static void desync_shoot(const char *dir, unsigned n, const Machine *ref, const 
     fclose(f);
 }
 
-typedef struct {
-    ClassicPresent *renderer;
-    uint64_t motion, texture, epoch;
-    uint32_t serial, width, height;
-    double blend;
-    ColourMode color;
-    bool pal, dirty;
-} ClassicCache;
-
 /* A comparison can render the endpoint before the window needs it. Keep
  * the RGB result and texture upload state separate, including across F7. */
-static bool render_classic(ClassicCache *cache, Machine *out, const DecodedScene *scene, double blend, bool pal, ColourMode color)
+static bool render_classic(ClassicCache *cache, Machine *out, const DecodedScene *scene, double blend,
+                           bool pal, ColourMode color, unsigned requested, int texture_limit)
 {
     const uint32_t w = out->last.width, h = out->last.height;
+    if (!w || !h) return false;
+    const unsigned limit = texture_limit > 0 ? texture_limit / SDL_max(w, h) : CLASSIC_SCALE_MAX;
+    const unsigned scale = SDL_min(requested, limit);
+    if (!scale) return false;
+    if (scale < requested && (cache->requested != requested || cache->scale != scale))
+        log_printf(stderr, LOG_WARNING, "[C] %ux raster limited to %ux by GPU texture size\n", requested, scale);
     if (cache->serial == scene->held && cache->epoch == scene->resource_epoch &&
         cache->motion == scene->motion_version && cache->texture == scene->texture_version &&
         cache->blend == blend && cache->pal == pal && cache->color == color &&
-        cache->width == w && cache->height == h)
+        cache->width == w && cache->height == h && cache->scale == scale) {
+        cache->requested = requested;
+        out->classic_rgb = cache;
         return true;
-    const size_t bytes = (size_t)w * h * 3;
+    }
+    const size_t bytes = (size_t)w * h * 3 * scale * scale;
     if (out->rgb_cap < bytes) {
         uint8_t *rgb = realloc(out->rgb, bytes);
         if (!rgb) return false;
         out->rgb = rgb;
         out->rgb_cap = bytes;
     }
-    if (!classic_present_picture(&cache->renderer, scene, blend, pal, color, out->rgb, w, h)) return false;
+    if (!classic_present_picture(&cache->renderer, scene, blend, pal, color, out->rgb, w, h, scale)) return false;
     *cache = (ClassicCache){.renderer = cache->renderer, .serial = scene->held, .epoch = scene->resource_epoch,
+                       .scene = scene, .native = cache->native, .native_cap = cache->native_cap,
+                       .requested = requested, .scale = scale,
                        .motion = scene->motion_version, .texture = scene->texture_version,
                        .blend = blend, .pal = pal, .color = color, .width = w, .height = h, .dirty = true};
+    out->classic_rgb = cache;
     return true;
 }
 
@@ -1643,17 +1688,17 @@ typedef struct {
     uint64_t pixels;
 } ClassicComparison;
 
-static void compare_classic(ClassicComparison *stats, const Machine *m, const Machine *replay, const char *dir)
+static void compare_classic(ClassicComparison *stats, const Machine *m, const uint8_t *replay, const char *dir)
 {
     const unsigned w = m->last.width, h = m->last.height;
     const size_t bytes = (size_t)w * h * 3;
     stats->compared++;
-    if (!memcmp(m->rgb, replay->rgb, bytes)) return;
+    if (!memcmp(m->rgb, replay, bytes)) return;
     const bool first = stats->different++ == 0;
     uint8_t *diff = first ? malloc(bytes) : NULL;
     unsigned pixels = 0;
     for (size_t i = 0; i < bytes; i += 3) {
-        const bool changed = memcmp(m->rgb + i, replay->rgb + i, 3) != 0;
+        const bool changed = memcmp(m->rgb + i, replay + i, 3) != 0;
         pixels += changed;
         if (diff) memset(diff + i, changed ? 255 : 0, 3);
     }
@@ -1662,7 +1707,7 @@ static void compare_classic(ClassicComparison *stats, const Machine *m, const Ma
     log_printf(stderr, LOG_DIFFERENCE, "L vs C: first difference at G frame %u, differing pixels: %u\n",
                m->last.frame, pixels);
     const char *names[] = {"l", "c", "diff"};
-    const uint8_t *images[] = {m->rgb, replay->rgb, diff};
+    const uint8_t *images[] = {m->rgb, replay, diff};
     for (unsigned i = 0; i < 3; i++) {
         char path[1024];
         if (snprintf(path, sizeof path, "%s/l-c-%u-%s.png", dir, m->last.frame, names[i]) >= (int)sizeof path ||
@@ -1778,6 +1823,7 @@ static void dev_restore_machine(Machine *m, const Machine *saved)
     m->thread = now.thread;
     m->rgb = now.rgb;
     m->rgb_cap = now.rgb_cap;
+    m->classic_rgb = now.classic_rgb;
     m->video = now.video;
     m->video_cap = now.video_cap;
     m->video_version = now.video_version;
@@ -2277,10 +2323,8 @@ static bool edit_video(Config *cfg, const LinkSettings *before, const LinkSettin
     profile->input_lag_original = (edit->flags & LINK_SETTINGS_INPUT_LAG_ORIGINAL) != 0;
     if (!locked) profile->steps = (edit->flags & LINK_SETTINGS_SIM_MASK) >> LINK_SETTINGS_SIM_SHIFT;
     if (edit->draw_distance) profile->draw_distance = edit->draw_distance;
-    if (renderer == TIMING_R) {
-        profile->resolution = edit->r_resolution;
-        profile->box = edit->r_box;
-    }
+    if (edit->r_resolution != before->r_resolution) profile->resolution = edit->r_resolution;
+    if (renderer == TIMING_R) profile->box = edit->r_box;
     config_remember_custom(cfg, renderer);
     return edit->flags & LINK_SETTINGS_PRESENTATION ? !(edit->flags & LINK_SETTINGS_PRESENTATION_ORIGINAL)
                                                     : renderer == TIMING_R;
@@ -2327,7 +2371,8 @@ static LinkSettings game_settings(const Config *cfg, unsigned box_limit, OsdMode
                          (profile->input_lag_original ? LINK_SETTINGS_INPUT_LAG_ORIGINAL : 0) : 0),
         .scale = (uint32_t)cfg->scale, .aspect = profile->aspect, .dither = profile->color,
         .draw_distance = cfg->view.cells[0].classic || box_limit ? profile->draw_distance : 0,
-        .r_resolution = profile->resolution, .r_box = profile->box,
+        .r_resolution = cfg->view.cells[0].classic ? classic_scale(profile->resolution) : profile->resolution,
+        .r_box = profile->box,
         .r_fps = profile->fps, .r_box_limit = box_limit,
         .video_preset = video_match(profile, renderer) | (cfg->has_custom[renderer] ? VIDEO_HAS_CUSTOM : 0),
         .input_devices = inputs | LINK_INPUT_RECORDING_MODES | (cfg->recording == RECORD_OFF ? LINK_INPUT_RECORDING_OFF : 0),
@@ -3165,6 +3210,9 @@ int main(int argc, char **argv)
         log_printf(stderr, LOG_DIFFERENCE, "SDL%s: %s\n", r_machine >= 0 ? " GPU, for R" : "", SDL_GetError());
         return 1;
     }
+    if (!r_gpu)
+        r_texture_limit = (int)SDL_GetNumberProperty(SDL_GetRendererProperties(renderer),
+            SDL_PROP_RENDERER_MAX_TEXTURE_SIZE_NUMBER, 16384);
     if (!r_gpu && !cli.headless)
         log_printf(stdout, LOG_NEUTRAL, "SDL renderer: %s\n", SDL_GetRendererName(renderer));
     if (solo_game && profile->steps && !force_legacy) {
@@ -3603,7 +3651,14 @@ int main(int argc, char **argv)
         const bool use_classic = classic_cell >= 0 && (!solo_game || !requested_r);
         const bool independent = use_r || use_classic;
         const int resolution_step = hotkey[LINK_HOTKEY_RESOLUTION_UP] - hotkey[LINK_HOTKEY_RESOLUTION_DOWN];
-        if (use_r && (hotkey[LINK_HOTKEY_BOX] || resolution_step)) {
+        if (use_classic && resolution_step && (!use_r || focus == classic_cell)) {
+            const unsigned scale = classic_step_resolution(classic->resolution, resolution_step);
+            if (scale != classic_scale(classic->resolution)) {
+                classic->resolution = scale;
+                config_remember_custom(&cfg, TIMING_C);
+                if (!play_path && !record_path) config_save(&cfg);
+            }
+        } else if (use_r && (hotkey[LINK_HOTKEY_BOX] || resolution_step)) {
             SDL_FRect viewport = {0};
             const unsigned limit = r_view_box_limit(renderer, r_profile->aspect, race_source_w, race_source_h, r_texture_limit, &viewport);
             if (hotkey[LINK_HOTKEY_BOX]) {
@@ -3793,6 +3848,12 @@ int main(int argc, char **argv)
         const bool hiding = demo_frame_hidden(playback, replay_host->entered, last);
         bool advance = force_present || (!paused && (!paced || hiding || turn_ns >= next_frame_ns));
         bool race_sample = false;
+        bool capture_frame = false, final_frame = false, demo_finished = false;
+        /* Sparse captures still need native draws for page feedback and glow
+         * history. Only rasterize extra samples for pictures we actually save. */
+        const bool sparse_classic = cli.headless && !dev.on && !perf.file && (shot_frame_n || shot);
+        const int classic_limit = sparse_classic ? 0 : r_texture_limit;
+        unsigned classic_raster = sparse_classic ? 1 : classic_scale(classic->resolution);
         uint64_t sample_ns = 0;
         if (paced) {
             /* The worker clock advances through unseen fields, the viewer's
@@ -4491,15 +4552,20 @@ int main(int argc, char **argv)
             osd_add(&osd, PERF_MACHINE, now - perf_mark - decode_ns);
             perf_mark = now;
         }
+        final_frame = !race_sample && frames + 1 == frames_wanted;
+        capture_frame = shot_frame_n && scene_machine >= 0 && !race_sample && machines[scene_machine].asked &&
+            in_frames(shot_frames, shot_frame_n, machines[scene_machine].last.frame);
+        if (sparse_classic && (capture_frame || (shot && final_frame)))
+            classic_raster = classic_scale(classic->resolution);
         /* Advance the PAL page and glow history even when presentation skips
          * a field. The window reuses this cached picture after verification. */
         if (classic_checkpoints && ref->asked && (classic_scene->field.head.flags & SCENE_FIELD_CLASSIC)) {
-            if (!render_classic(&classic_cache, ref, classic_scene, 1, true, classic->color)) {
+            if (!render_classic(&classic_cache, ref, classic_scene, 1, true, classic->color,
+                                classic_raster, classic_limit)) {
                 log_printf(stderr, LOG_DIFFERENCE, "cannot render Classic at G frame %u\n", ref->last.frame);
                 failed = true;
                 break;
             }
-            ref->classic_rgb = true;
         }
         /* Compare each new Classic picture at its PAL endpoint, not
          * interpolated presents, repeated fields or shared RGB menus. */
@@ -4508,9 +4574,11 @@ int main(int argc, char **argv)
             const LinkFrame *f = &sim->last;
             if (!dual_scene) classic_output->last = *f;
             const uint64_t start = profiling ? SDL_GetTicksNS() : 0;
+            const uint8_t *native;
             if (f->picture != LINK_PICTURE_RGB || !f->width || !f->height ||
                 f->width != classic_output->last.width || f->height != classic_output->last.height ||
-                !render_classic(&classic_cache, classic_output, classic_scene, 1, true, classic->color)) {
+                !render_classic(&classic_cache, classic_output, classic_scene, 1, true, classic->color,
+                                classic_raster, classic_limit) || !(native = native_picture(classic_output))) {
                 log_printf(stderr, LOG_DIFFERENCE, "cannot compare L and C at G frame %u\n", f->frame);
                 failed = true;
                 break;
@@ -4520,7 +4588,7 @@ int main(int argc, char **argv)
                 osd_add(&osd, PERF_COMPOSE, elapsed);
                 perf_mark += elapsed;
             }
-            compare_classic(&classic_stats, sim, classic_output, desync_dir);
+            compare_classic(&classic_stats, sim, native, desync_dir);
         }
         for (int i = 0; i < count; i++) {
             Machine *m = &machines[i];
@@ -4826,13 +4894,18 @@ int main(int argc, char **argv)
             /* The clock each machine reached the line with is pre-race state,
              * so its difference is part of the pre-race reporting. */
         }
-        if (play_path && demo_over(played, &ref->cursor) && !dev.on) running = false;
+        demo_finished = play_path && !dev.on && demo_over(played, &ref->cursor);
+        if (demo_finished) {
+            final_frame = true;
+            if (shot) classic_raster = classic_scale(classic->resolution);
+            else if (!capture_frame) running = false;
+        }
         if (play_path && demo_over(played, &ref->cursor) && dev.on && !dev.live) { /* dev: */
             dev.live = paused = true;
             dev_say("%s is used up at frame %u; paused, taking live input\n", play_path, ref->last.frame);
         }
 
-        if (running && !paused && demo_frame_hidden(playback, ref->entered, &ref->last)) {
+        if (running && !demo_finished && !paused && demo_frame_hidden(playback, ref->entered, &ref->last)) {
             if (profiling) osd_split(&osd, PERF_ANALYSIS, perf_mark);
             continue;
         }
@@ -4852,7 +4925,7 @@ int main(int argc, char **argv)
             --keyboard_steps;
         }
         if (paced && !paused && running && !menu_changed && r_catchup_fields < 2 && !shot_frame_n &&
-            frames + 1 != frames_wanted && SDL_GetTicksNS() >= next_frame_ns) {
+            !final_frame && SDL_GetTicksNS() >= next_frame_ns) {
             /* Bound catch-up in PAL fields, not detached substeps. One
              * VSync wait can leave more than two substeps due. */
             r_catchup_fields += !race_sample;
@@ -4912,23 +4985,20 @@ int main(int argc, char **argv)
             if (!display_paced && !present_period && (paused || (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED)))
                 present_period = refresh;
             const uint64_t now = SDL_GetTicksNS();
-            const bool capture = shot_frame_n && scene_machine >= 0 && advance && !race_sample &&
-                machines[scene_machine].asked && in_frames(shot_frames, shot_frame_n, machines[scene_machine].last.frame);
-            const bool final_frame = advance && !race_sample && frames + 1 == frames_wanted;
 #ifdef __SWITCH__
-            if (!present_ready && !force_present && !capture && !final_frame) goto next_turn;
+            if (!present_ready && !force_present && !capture_frame && !final_frame) goto next_turn;
 #endif
 #ifdef __ANDROID__
             if (display_paced) {
                 /* Use the newest pulse, not one submission for every missed refresh. */
-                if (!android_frame_ns && !force_present && !capture && !final_frame) goto next_turn;
+                if (!android_frame_ns && !force_present && !capture_frame && !final_frame) goto next_turn;
                 android_frame_ns = 0;
             }
 #endif
             if (menu_changed) {
                 next_present_ns = now + present_period;
             } else if (present_period && now < next_present_ns) {
-                if (!force_present && !capture && !final_frame)
+                if (!force_present && !capture_frame && !final_frame)
                     goto next_turn;
             } else if (present_period) {
                 /* Keep a steady deadline, but do not burst missed presentations. */
@@ -5014,20 +5084,19 @@ int main(int argc, char **argv)
                      * even when the window interpolates between endpoints. */
                     const bool pal = classic->fps == R_FPS_PAL;
                     if (!render_classic(&classic_cache, m, classic_scene, pal ? 1 : blend,
-                                        check_classic || pal, classic->color)) {
+                                        check_classic || pal, classic->color, classic_raster, classic_limit)) {
                         log_printf(stderr, LOG_DIFFERENCE, "[C] cannot present Classic scene %u at frame %u (%ux%u)\n",
                                    classic_scene->held,m->last.frame,m->last.width,m->last.height);
                         failed = true; running = false; break;
                     }
-                    m->classic_rgb = true;
                 } else if (replay) {
                     classic_cache.serial = 0;
                 }
                 if (replay) {
                     classic_picture = m;
-                    if (advance && machines[sim_machine].asked && in_frames(shot_frames, shot_frame_n, m->last.frame)
-                        && !write_shot(shot_dir, m, "c"))
+                    if (capture_frame && !write_shot(shot_dir, m, "c"))
                         shot_failed = true;
+                    if (classic_scene_ready && sparse_classic) continue;
                 }
                 /* The race draws into the other page until PutDispEnv. Outside
                  * that path (notably the startup logo), VRAM can change in place. */
@@ -5047,6 +5116,10 @@ int main(int argc, char **argv)
                     fresh[c] = classic_scene_ready ? classic_cache.dirty : f->display_serial != displayed[c];
                     displayed[c] = f->display_serial;
                     if (classic_scene_ready) classic_cache.dirty = false;
+                } else if (classic_scene_ready) {
+                    log_printf(stderr, LOG_DIFFERENCE, "[C] cannot display Classic picture: %s\n", SDL_GetError());
+                    failed = true;
+                    running = false;
                 }
                 continue;
             }
@@ -5264,6 +5337,9 @@ int main(int argc, char **argv)
                              p->tiles, p->render_passes, p->depth_copies);
                 } else {
                     snprintf(gpu_status, sizeof gpu_status, "GPU: timings require Remastered");
+                    if (c == classic_cell && classic_picture && classic_picture->classic_rgb)
+                        snprintf(detail, sizeof detail, "Resolution %ux\n%ux%u", classic_cache.scale,
+                                 classic_cache.width * classic_cache.scale, classic_cache.height * classic_cache.scale);
                 }
                 const OsdInfo info = {
                     .tag = {cell_tag(&cfg.view, machines, c)},
@@ -5314,6 +5390,7 @@ int main(int argc, char **argv)
 
     next_turn:
         if (advance && !race_sample && ++frames == frames_wanted) running = false;
+        if (demo_finished) running = false;
         if (profiling) perf_mark = osd_split(&osd, PERF_COMPOSE, perf_mark);
 
 #ifdef __ANDROID__
@@ -5391,8 +5468,7 @@ int main(int argc, char **argv)
                            r_gpu ? SDL_GetError() : "R is unavailable");
                 shot_failed = true;
             }
-        } else if (!((picture->last.picture == LINK_PICTURE_RGB || picture->classic_rgb) &&
-                     ship_shot_png(shot, picture->last.width, picture->last.height, 3, picture->rgb))) {
+        } else if (!write_rgb_shot(shot, picture)) {
             log_printf(stderr, LOG_DIFFERENCE, "cannot write %s\n", shot);
             shot_failed = true;
         }
@@ -5517,6 +5593,7 @@ int main(int argc, char **argv)
         free(classic_scene);
     }
     classic_present_free(classic_cache.renderer);
+    free(classic_cache.native);
     menu_ink_clear(&classic_menu);
     menu_ink_clear(&remastered_menu);
     r_trace_close(); /* dev: */

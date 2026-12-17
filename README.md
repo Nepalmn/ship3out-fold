@@ -47,7 +47,7 @@ You can also select a ZIP containing one CHD or one CUE alongside all its BIN fi
 
 ## Renderers
 
-**Classic** reproduces the original PlayStation look. **Remastered** supports higher resolutions, and ultrawide displays. Both renderers offer extended draw distance and unlocked FPS.
+**Classic** reproduces the original PlayStation look. **Remastered** supports widescreen and ultrawide displays. Both renderers offer higher internal resolutions, extended draw distance and unlocked FPS.
 
 Choose a renderer in **Video Options** or press **F7** to switch without leaving the race.
 
@@ -80,7 +80,7 @@ These are defaults that can be remapped:
 - **P**: pause (toggle). **N**: advance one frame while paused; hold to repeat.
 - **Space**: turbo, as fast as the host allows (toggle). **Tab**: fast-forward while held.
 - **F4**: cycle the Remastered renderer's Downsample To setting.
-- **F5 / F6**: decrease / increase Remastered rendering resolution.
+- **F5 / F6**: decrease / increase the current renderer's internal resolution.
 - **F7**: switch between Classic and Remastered with their last settings.
 - **F8**: toggle the director camera.
 - **F9**: toggle the race HUD.
@@ -95,7 +95,7 @@ one topic or `ship3out --help-all` for the full list.
 
 ```sh
 ship3out --disc-image game.chd --preset improved -f
-ship3out --renderer classic --draw-distance full
+ship3out --renderer classic --c-resolution 4x --draw-distance full
 ship3out --renderer remastered --resolution 4x --downsample 2x --draw-distance full
 ship3out --preset classic --fps 120 --sim-rate stock -w --window-scale 2
 ship3out --sim-rate 4x --record race.dmo
@@ -123,6 +123,8 @@ See [comparisons and captures](BUILDING.md#comparisons-and-captures).
 ### Video
 
 In **Video Options**, use **Preset** to change the picture and race timing together. **Classic** uses the original PAL timing and input lag. **Improved** keeps stock PAL simulation but smooths the picture and reduces input lag. **Modern** adds high-resolution widescreen graphics while keeping stock PAL simulation and the original draw distance. **Remastered** switches to detached 1× simulation and full draw distance. Both use reduced input lag. **Ridiculous** requests maximum resolution, uncapped FPS and 8× simulation.
+
+In Classic, **Resolution** ranges from **1×** (native) to **16×** the game's original width and height. Higher settings sharpen edges but keep the original vertex jitter and texture warping. Classic renders on the CPU, so high multipliers can be slow.
 
 **Simulation Rate** changes how frequent the game world is simulated, not just how often frames are drawn. It's not required for unlocked fps.
 The currently recommended way to play is to keep it to Stock PAL and raise **FPS Limit**.

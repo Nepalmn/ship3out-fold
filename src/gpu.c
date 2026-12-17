@@ -13,6 +13,11 @@
 #ifdef SHIP_CLASSIC_RASTER
 #include "classic/classic_raster.h"
 static uint16_t *vram;
+static struct {
+    int x, y, width, height, scale, pitch;
+    uint16_t *pixels;
+    uint8_t *rgb;
+} scaled;
 static void (*const classic_texture_hook)(const uint16_t *, int, int, int, int) = NULL;
 #define gpu_texture_hook classic_texture_hook
 #else
@@ -101,9 +106,9 @@ static inline int vram_at(int x, int y)
 /* VRAM write state. Pixel loops snapshot it: a byte store to vram_hi may
  * alias any global, which would otherwise reload it for every pixel. That
  * includes the VRAM pointer itself where it is one. */
-typedef struct { uint16_t *px; ColourMode mode; bool set, check; } Store;
+typedef struct { uint16_t *px; ColourMode mode; bool set, check; uint8_t *rgb; } Store;
 
-static inline Store store_now(void) { return (Store){ vram, colour_mode, mask_set, mask_check }; }
+static inline Store store_now(void) { return (Store){ vram, colour_mode, mask_set, mask_check, vram_hi }; }
 
 /* One pixel to both buffers under one mask test.  `r`,`g`,`b` are the
  * untruncated colour, used only in COLOUR_TRUE. */
@@ -112,9 +117,9 @@ static ALWAYS_INLINE void store_at(Store st, int i, uint16_t colour, int r, int 
     if (st.check && (st.px[i] & 0x8000u)) return;
     st.px[i] = st.set ? (colour | 0x8000u) : colour;
     if (st.mode == COLOUR_TRUE) {
-        vram_hi[i * 3 + 0] = (uint8_t)r;
-        vram_hi[i * 3 + 1] = (uint8_t)g;
-        vram_hi[i * 3 + 2] = (uint8_t)b;
+        st.rgb[i * 3 + 0] = (uint8_t)r;
+        st.rgb[i * 3 + 1] = (uint8_t)g;
+        st.rgb[i * 3 + 2] = (uint8_t)b;
     }
 }
 
@@ -240,7 +245,7 @@ typedef struct {
 
 static inline Pen pen_of(const Style *s)
 {
-    Store st = { vram, colour_mode, s->mask_set, s->mask_check };
+    Store st = { vram, colour_mode, s->mask_set, s->mask_check, vram_hi };
     return (Pen){ *s, st, s->u_keep, s->u_set, s->v_keep, s->v_set,
                   st.px + s->page.y * VRAM_W + s->page.x,
                   st.px + s->clut_y * VRAM_W + s->clut_x };
@@ -290,7 +295,7 @@ static ALWAYS_INLINE bool texel(const Pen *p, int u, int v, uint16_t *out)
     v = (v & p->v_keep) | p->v_set;
 
     const TexturePage *page = &p->s.page;
-    const uint16_t *px = p->st.px;
+    const uint16_t *px = vram;
 #define AT(x, y) px[vram_at(x, y)]
     uint16_t raw;
     switch (page->depth) {
@@ -347,11 +352,10 @@ static ALWAYS_INLINE Rgb dither_at(ColourMode mode, int x, int y, int r, int g, 
 /* One pixel. Callers pass the primitive's flags as constants where they can,
  * leaving no flag tests in their loops; `raw`, `depth` and `u`,`v` matter
  * only when textured, and a negative depth reads through texel(). */
-static ALWAYS_INLINE void plot(const Pen *p, int x, int y, Rgb c, int u, int v,
+static ALWAYS_INLINE void plot(const Pen *p, int i, int x, int y, Rgb c, int u, int v,
                                bool textured, bool semi, bool raw, int depth)
 {
     const Style *s = &p->s;
-    const int i = vram_at(x, y);
     uint16_t fg_bits;
     Rgb fg8;
 
@@ -386,7 +390,8 @@ static ALWAYS_INLINE void plot(const Pen *p, int x, int y, Rgb c, int u, int v,
     /* COLOUR_TRUE blends at 8 bits against the shadow; every other mode
      * blends in 5 bits exactly as the hardware does. */
     if (p->st.mode == COLOUR_TRUE) {
-        Rgb k = { vram_hi[i * 3], vram_hi[i * 3 + 1], vram_hi[i * 3 + 2] };
+        const uint8_t *rgb = p->st.rgb + i * 3;
+        Rgb k = { rgb[0], rgb[1], rgb[2] };
         Rgb out = blend(k, fg8.r, fg8.g, fg8.b, s->page.blend);
         store_at(p->st, i, pack(out.r, out.g, out.b), clamp8(out.r),
                  clamp8(out.g), clamp8(out.b));
@@ -431,6 +436,23 @@ static ALWAYS_INLINE void plot(const Pen *p, int x, int y, Rgb c, int u, int v,
 
     put_at(p->st, i, out_color);
 }
+
+#ifdef SHIP_CLASSIC_RASTER
+/* Lines and sprites still cover whole native pixels. Blend each sample
+ * separately: their background can be a subpixel triangle edge. */
+static void scaled_pixel(Pen pen, int x, int y, Rgb c, int u, int v)
+{
+    x -= scaled.x;
+    y -= scaled.y;
+    if ((unsigned)x >= (unsigned)scaled.width || (unsigned)y >= (unsigned)scaled.height) return;
+    pen.st.px = scaled.pixels;
+    pen.st.rgb = scaled.rgb;
+    const int n = scaled.scale;
+    for (int j = y*n; j < (y+1)*n; ++j)
+        for (int k = x*n; k < (x+1)*n; ++k)
+            plot(&pen, j*scaled.pitch+k, k, j, c, u, v, pen.s.textured, pen.s.semi, pen.s.raw, -1);
+}
+#endif
 
 /* texel() wraps both page and CLUT reads around the end of a VRAM row.
  * Reject a whole page rather than predicting which interpolated UVs hit. */
@@ -506,9 +528,15 @@ typedef struct {
 /* The row loop as one instance per combination of flags, all constants. */
 static ALWAYS_INLINE void triangle_rows_as(const Triangle *t, int first, int end,
                                            bool textured, bool gouraud, bool semi, bool raw,
-                                           int depth, int how)
+                                           int depth, int how, int pitch)
 {
-    const Pen pen = pen_as(t->style, how);
+    Pen pen = pen_as(t->style, how);
+#ifdef SHIP_CLASSIC_RASTER
+    if (pitch) {
+        pen.st.px = scaled.pixels;
+        pen.st.rgb = scaled.rgb;
+    }
+#endif
     const Vertex *o = t->origin;
     const int shift = ATTRIB_SHIFT + ATTRIB_POST_SHIFT;
     const long long half = 1LL << (shift - 1);
@@ -543,7 +571,8 @@ static ALWAYS_INLINE void triangle_rows_as(const Triangle *t, int first, int end
                     col = (Rgb){r >> shift, g >> shift, b >> shift};
                     r += drdx; g += dgdx; b += dbdx;
                 }
-                plot(&pen, x, y, col, (int)(u >> shift), (int)(v >> shift), textured, semi, raw, depth);
+                plot(&pen, pitch ? y*pitch+x : vram_at(x,y), x, y, col,
+                     (int)(u >> shift), (int)(v >> shift), textured, semi, raw, depth);
                 if (textured) { u += dudx; v += dvdx; }
             }
         }
@@ -568,15 +597,59 @@ static unsigned rows_key(const Style *s, unsigned k, int *depth, int *how)
     return k << 4 | (unsigned)(*depth + 1) << 2 | (unsigned)*how;
 }
 
+#ifdef SHIP_CLASSIC_RASTER
+/* Only increase the sampling density. Keep the GTE's integer vertices,
+ * native span rejection, and quantized affine gradients. Each worker
+ * owns the same band of native rows on both targets. */
+static void scaled_triangle(const Triangle *t, int first, int end)
+{
+    const int n = scaled.scale;
+    first -= scaled.y;
+    end -= scaled.y;
+    if (first < 0) first = 0;
+    if (end > scaled.height) end = scaled.height;
+    if (first >= end) return;
+    Triangle hi = *t;
+    hi.left = (t->left-scaled.x)*n;
+    hi.right = (t->right-scaled.x)*n;
+    if (hi.left < 0) hi.left = 0;
+    if (hi.right > scaled.pitch) hi.right = scaled.pitch;
+    if (hi.left >= hi.right) return;
+    Vertex v[3];
+    for (int i = 0; i < 3; ++i) {
+        v[i] = *t->v[i];
+        v[i].x = (v[i].x-scaled.x)*n;
+        v[i].y = (v[i].y-scaled.y)*n;
+        hi.v[i] = &v[i];
+        if (t->origin == t->v[i]) hi.origin = &v[i];
+    }
+    const Style *s = t->style;
+    if (s->textured) {
+        hi.dudx /= n; hi.dudy /= n;
+        hi.dvdx /= n; hi.dvdy /= n;
+    }
+    if (s->gouraud) {
+        hi.drdx /= n; hi.drdy /= n;
+        hi.dgdx /= n; hi.dgdy /= n;
+        hi.dbdx /= n; hi.dbdy /= n;
+    }
+    triangle_rows_as(&hi, first*n, end*n, s->textured, s->gouraud, s->semi, s->raw,
+                     unwrapped_depth(s), STORE_ANY, scaled.pitch);
+}
+#endif
+
 static void triangle_rows(const void *data, int first, int end)
 {
     const Triangle *t = data;
+#ifdef SHIP_CLASSIC_RASTER
+    if (scaled.scale) scaled_triangle(t, first, end);
+#endif
     const Style *s = t->style;
     const unsigned k = s->textured << 3 | s->gouraud << 2 | s->semi << 1 | (s->textured && s->raw);
     int depth, how;
     switch (rows_key(s, k, &depth, &how)) {
 #define ROWS(k, d, h) case (k) << 4 | ((d) + 1) << 2 | (h): \
-        triangle_rows_as(t, first, end, (k) & 8, (k) & 4, (k) & 2, (k) & 1, d, h); return;
+        triangle_rows_as(t, first, end, (k) & 8, (k) & 4, (k) & 2, (k) & 1, d, h, 0); return;
 #define PLAIN(k, d) ROWS(k, d, STORE_TRUNCATE) ROWS(k, d, STORE_TRUE)
 #define SHADED(k, d) PLAIN(k, d) ROWS(k, d, STORE_DITHER)
 #define PAGES(k, as) as(k, 0) as(k, 1) as(k, 2)
@@ -608,7 +681,7 @@ static ALWAYS_INLINE void rect_rows_as(const Rectangle *r, int y, int end, bool 
     const Rgb colour = r->colour;
     for (; y < end; ++y)
         for (int x = left; x < right; ++x)
-            plot(&pen, x, y, colour, u + x, v + y, textured, semi, raw, depth);
+            plot(&pen, vram_at(x,y), x, y, colour, u + x, v + y, textured, semi, raw, depth);
 }
 
 /* As triangle_rows(), in the same key; rectangles are never dithered. */
@@ -616,6 +689,14 @@ static void rect_rows(const void *data, int y, int end)
 {
     const Rectangle *r = data;
     const Style *s = r->style;
+#ifdef SHIP_CLASSIC_RASTER
+    if (scaled.scale) {
+        const Pen pen = pen_of(s);
+        for (int j = y; j < end; ++j)
+            for (int x = r->left; x < r->right; ++x)
+                scaled_pixel(pen, x, j, r->colour, r->u+x, r->v+j);
+    }
+#endif
     const unsigned k = s->textured << 3 | s->semi << 1 | (s->textured && s->raw);
     int depth, how;
     switch (rows_key(s, k, &depth, &how)) {
@@ -993,7 +1074,10 @@ static void line_segment(int x0, int y0, int x1, int y1, Rgb c0, Rgb c1,
         if (x >= area_x0 && x <= area_x1 && y >= area_y0 && y <= area_y1) {
             Rgb c = { (curr >> RGB_SHIFT) & 0xFF, (curg >> RGB_SHIFT) & 0xFF,
                       (curb >> RGB_SHIFT) & 0xFF };
-            plot(&pen, x, y, c, 0, 0, false, semi, false, -1);
+#ifdef SHIP_CLASSIC_RASTER
+            if (scaled.scale) scaled_pixel(pen, x, y, c, 0, 0);
+#endif
+            plot(&pen, vram_at(x,y), x, y, c, 0, 0, false, semi, false, -1);
         }
         curx += dxdk; cury += dydk;
         curr += drdk; curg += dgdk; curb += dbdk;
@@ -1055,6 +1139,35 @@ static void poly_word(uint32_t word)
     poly_want_colour = poly_shaded;
 }
 
+#ifdef SHIP_CLASSIC_RASTER
+/* Seed untouched samples from the display page. Also mirror VRAM clears
+ * and transfers, which bypass the primitive rasterizer. */
+static void scaled_run(int x, int y, int count)
+{
+    const int n = scaled.scale;
+    if (y < scaled.y || y >= scaled.y + scaled.height) return;
+    int end = x + count;
+    if (end > scaled.x + scaled.width) end = scaled.x + scaled.width;
+    if (x < scaled.x) x = scaled.x;
+    if (x >= end) return;
+    const int start = ((y-scaled.y)*scaled.pitch + x-scaled.x)*n;
+    const int length = (end-x)*n;
+    int at = start;
+    for (; x < end; ++x) {
+        const int src = vram_at(x,y);
+        for (int j = 0; j < n; ++j, ++at) {
+            scaled.pixels[at] = vram[src];
+            if (colour_mode == COLOUR_TRUE) memcpy(scaled.rgb+3*at, vram_hi+3*src, 3);
+        }
+    }
+    for (int j = 1; j < n; ++j) {
+        at = start+j*scaled.pitch;
+        memcpy(scaled.pixels+at, scaled.pixels+start, length*sizeof(uint16_t));
+        if (colour_mode == COLOUR_TRUE) memcpy(scaled.rgb+3*at, scaled.rgb+3*start, length*3);
+    }
+}
+#endif
+
 /* `n` pixels from VRAM index `i` in one colour, sixteen at a time. */
 static void fill_run(int i, int n, uint16_t colour, const uint8_t *hi16)
 {
@@ -1063,6 +1176,9 @@ static void fill_run(int i, int n, uint16_t colour, const uint8_t *hi16)
     for (int k = 0; k < n; k += 4) memcpy(px + k, &four, sizeof four);
     if (hi16)
         for (int k = 0; k < n; k += 16) memcpy(&vram_hi[(size_t)(i + k) * 3], hi16, 48);
+#ifdef SHIP_CLASSIC_RASTER
+    if (scaled.scale) scaled_run(i % VRAM_W, i / VRAM_W, n);
+#endif
 }
 
 static void fill_rect(void)
@@ -1105,6 +1221,9 @@ static void copy_vram(void)
                 store_at(st, di, v, vram_hi[si * 3], vram_hi[si * 3 + 1], vram_hi[si * 3 + 2]);
             else
                 put_at(st, di, v);
+#ifdef SHIP_CLASSIC_RASTER
+            if (scaled.scale) scaled_run(di % VRAM_W, di / VRAM_W, 1);
+#endif
         }
     if (gpu_texture_hook) gpu_texture_hook(vram, dx, dy, w, h);
 }
@@ -1235,6 +1354,9 @@ void gpu_gp0(uint32_t word)
                 vram_hi[i * 3 + 2] = (uint8_t)expand5((v >> 10) & 31);
             }
             if (++xfer_col == xfer_w) { xfer_col = 0; xfer_row++; }
+#ifdef SHIP_CLASSIC_RASTER
+            if (scaled.scale) scaled_run(i % VRAM_W, i / VRAM_W, 1);
+#endif
         }
         if (xfer_row >= xfer_h) {
             xfer_in = false;
@@ -1555,6 +1677,19 @@ void classic_raster_begin(uint16_t *pixels, ColourMode mode)
     batching = gpu_parallel_rows != NULL;
 }
 
+void classic_raster_scale(uint16_t *pixels, uint8_t *rgb, int x, int y, int width, int height, int scale)
+{
+    scaled.x = x;
+    scaled.y = y;
+    scaled.width = width;
+    scaled.height = height;
+    scaled.pitch = width*scale;
+    scaled.scale = scale;
+    scaled.pixels = pixels;
+    scaled.rgb = rgb;
+    for (int row = y; row < y+height; ++row) scaled_run(x,row,width);
+}
+
 void classic_raster_words(const uint32_t *words, unsigned count)
 {
     for (unsigned i = 0; i < count; ++i) classic_word(words[i]);
@@ -1566,7 +1701,19 @@ void classic_raster_rgb(uint8_t *out, int pitch, int x, int y, int width, int he
     batching = false;
     disp_w = width;
     disp_h = height;
-    compose_display(out, pitch, x, y);
+    if (scaled.scale) {
+        const int rows = height*scaled.scale;
+        const int used = (width - (width%4 == 1))*scaled.scale;
+        uint8_t wide[32];
+        for (int v = 0; v < 32; ++v) wide[v] = (uint8_t)expand5(v);
+        for (int row = 0; row < rows; ++row) {
+            const int start = row*scaled.pitch;
+            if (colour_mode != COLOUR_TRUE)
+                expand_run(out+3*start, scaled.pixels+start, used, wide);
+            if (used < scaled.pitch) memset(out+3*(start+used), 0, 3*(scaled.pitch-used));
+        }
+        scaled.scale = 0;
+    } else compose_display(out, pitch, x, y);
     vram = NULL;
 }
 #else

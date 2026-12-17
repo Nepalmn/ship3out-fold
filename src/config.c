@@ -58,7 +58,8 @@ static bool same_video(const VideoProfile *a, const VideoProfile *b, unsigned re
     return a->fps == b->fps && a->steps == b->steps && a->color == b->color &&
            a->aspect == b->aspect && a->vsync == b->vsync && a->input_lag_original == b->input_lag_original &&
            a->draw_distance == b->draw_distance &&
-           (renderer != TIMING_R || (a->resolution == b->resolution && a->box == b->box));
+           (renderer == TIMING_C ? classic_scale(a->resolution) == classic_scale(b->resolution)
+                                 : a->resolution == b->resolution && a->box == b->box);
 }
 
 VideoPreset video_match(const VideoProfile *profile, unsigned renderer)
@@ -821,15 +822,14 @@ static bool set_video(VideoProfile *profile, unsigned renderer, const char *key,
         else return false;
         return true;
     }
-    if (renderer != TIMING_R) return false;
-    if (!strcmp(key, "resolution") || !strcmp(key, "box")) {
+    if (!strcmp(key, "resolution") || (renderer == TIMING_R && !strcmp(key, "box"))) {
         const bool box = !strcmp(key, "box");
         unsigned *scale = box ? &profile->box : &profile->resolution;
-        if (!strcmp(value, box ? "off" : "auto")) { *scale = 0; return true; }
+        if (renderer == TIMING_R && !strcmp(value, box ? "off" : "auto")) { *scale = 0; return true; }
         char *end;
         long n = strtol(value, &end, 10);
         if (*end == 'x') end++;
-        if (end == value || *end || n < 1 || n > R_SCALE_MAX) return false;
+        if (end == value || *end || n < 1 || n > (renderer == TIMING_C ? CLASSIC_SCALE_MAX : R_SCALE_MAX)) return false;
         *scale = (unsigned)n;
         return true;
     }
@@ -1238,7 +1238,7 @@ static bool write_video(FILE *f, const char *prefix, const VideoProfile *p)
         return false;
     if (fprintf(f, "%sdraw-distance = %s\n", prefix,
                 p->draw_distance == SCENE_DRAW_ORIGINAL ? "original" : "full") < 0) return false;
-    if (*prefix != 'r') return true;
+    if (*prefix == 'c') return fprintf(f, "%sresolution = %ux\n", prefix, classic_scale(p->resolution)) >= 0;
     char resolution[16] = "auto", box[16] = "off";
     if (p->resolution) snprintf(resolution, sizeof resolution, "%ux", p->resolution);
     if (p->box) snprintf(box, sizeof box, "%ux", p->box);

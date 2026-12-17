@@ -41,6 +41,7 @@ class CliTests(unittest.TestCase):
     def test_cli_excludes_file_only_spellings(self):
         for arg in ['--window-scale=free', '--window-scale=2x', '--draw-distance=all',
                     '--view=goose', '--resolution=4', '--downsample=2', '--resolution=33x',
+                    '--c-resolution=4', '--c-resolution=17x', '--c-resolution=0x', '--c-resolution=auto',
                     '--aspect=off', '--c-color=truecolor', '--color=on', '--overlay=dev',
                     '--music=yes', '--turbo=false', '--skip-movies=1', '--sim-rate=2',
                     '--quiet', '-q']:
@@ -76,6 +77,16 @@ class CliTests(unittest.TestCase):
         self.assertEqual(a['screen-y'], '-16')
         r = self.settings('--renderer', 'remastered', '--resolution=32x', '--downsample', '2x')
         self.assertEqual((r['r-resolution'], r['r-box']), ('32x', '2x'))
+
+    def test_resolution_per_renderer(self):
+        cfg = self.root / 'settings.cfg'
+        cfg.write_text('c-resolution = 4x\nr-resolution = 8x\n')
+        native = self.settings('--config', cfg, '--renderer', 'classic', '--c-resolution', '1x')
+        self.assertEqual((native['c-preset'], native['c-resolution'], native['r-resolution']), ('classic', '1x', '8x'))
+        dual = self.settings('--config', cfg, '--view', 'c,r', '--resolution=32x')
+        self.assertEqual((dual['c-preset'], dual['c-resolution'], dual['r-resolution']), ('custom', '4x', '32x'))
+        high = self.settings('--c-resolution=16x', '--preset', 'improved')
+        self.assertEqual((high['c-preset'], high['c-resolution']), ('custom', '16x'))
 
     def test_draw_distance_per_renderer(self):
         cfg = self.root / 'settings.cfg'

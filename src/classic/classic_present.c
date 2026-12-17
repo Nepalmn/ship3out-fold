@@ -13,6 +13,8 @@ struct ClassicPresent {
     POLY_FT4 *quads;
     POLY_FT3 *split;
     uint8_t *packets;
+    uint16_t *scaled;
+    size_t scaled_pixels;
     /* A GTE OTZ is unsigned 16-bit; the triangle pass divides it by 32,
      * then adds 20. Entries beyond the original table are not displayed. */
     ShipOrderingTag ot[(UINT16_MAX>>5)+21];
@@ -88,7 +90,8 @@ static bool prepare(ClassicPresent *p,const DecodedScene *s)
     return true;
 }
 
-bool classic_present_picture(ClassicPresent **state,const DecodedScene *s,double blend, bool pal,ColourMode mode,uint8_t *rgb,int width,int height)
+bool classic_present_picture(ClassicPresent **state,const DecodedScene *s,double blend, bool pal,
+                             ColourMode mode,uint8_t *rgb,int width,int height,unsigned scale)
 {
     if (!*state) {
         ClassicPresent *p=calloc(1,sizeof *p);
@@ -98,8 +101,18 @@ bool classic_present_picture(ClassicPresent **state,const DecodedScene *s,double
     }
     ClassicPresent *p=*state;
     if (!prepare(p,s)) return false;
+    const int16_t *rect=s->field.display;
+    const size_t pixels=(size_t)width*height*scale*scale;
+    if (scale>1 && pixels>p->scaled_pixels) {
+        uint16_t *buf=realloc(p->scaled,pixels*sizeof *buf);
+        if (!buf) return false;
+        p->scaled=buf;
+        p->scaled_pixels=pixels;
+    }
     classic_glow_sample(&p->glow,s,blend,pal);
     classic_raster_begin(s->vram,mode);
+    if (scale>1)
+        classic_raster_scale(p->scaled,rgb,rect[0],rect[1],width,height,scale);
     for (unsigned v=0;v<s->view_count;++v) {
         Gte g={0}; ShipClipInput clip={0};
         ShipRenderer r={.gte=&g,.ot=p->ot,.shared=p->shared,.clip=&clip,.packets=p->packets,
@@ -107,14 +120,21 @@ bool classic_present_picture(ClassicPresent **state,const DecodedScene *s,double
         classic_view_submit(p->circuit,&p->sky,s,v,blend,&p->glow.view[v],&r);
         classic_submit_ot(p->ot+SCENE_CLASSIC_BUCKETS-1);
     }
-    const int16_t *rect=s->field.display;
     classic_raster_rgb(rgb,width*3,rect[0],rect[1],width,height);
     return true;
+}
+
+void classic_present_native(const DecodedScene *s,ColourMode mode,uint8_t *rgb,int width,int height)
+{
+    const int16_t *rect=s->field.display;
+    classic_raster_begin(s->vram,mode);
+    classic_raster_rgb(rgb,width*3,rect[0],rect[1],width,height);
 }
 
 void classic_present_free(ClassicPresent *p)
 {
     if (!p) return;
     classic_circuit_free(p->circuit);
+    free(p->scaled);
     free(p->packets); free(p->quads); free(p->split); free(p);
 }

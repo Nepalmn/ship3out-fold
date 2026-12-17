@@ -741,7 +741,9 @@ static void test_config(const char *directory)
     assert(config_set(&cfg, "c-vsync", "off") && config_set(&cfg, "r-vsync", "on"));
     assert(config_set(&cfg, "c-fps", "uncapped") && config_set(&cfg, "c-sim-steps", "8"));
     assert(config_set(&cfg, "r-fps", "120") && config_set(&cfg, "r-sim-steps", "2"));
-    assert(!config_set(&cfg, "c-custom-resolution", "2x") && !cfg.has_custom[TIMING_C]);
+    assert(!config_set(&cfg, "c-custom-resolution", "17x") && !cfg.has_custom[TIMING_C]);
+    assert(!config_set(&cfg, "c-custom-box", "2x"));
+    assert(config_set(&cfg, "c-custom-resolution", "16x"));
     assert(!config_set(&cfg, "r-custom-sim-steps", "9") && !cfg.has_custom[TIMING_R]);
     assert(config_set(&cfg, "c-custom-fps", "60") && config_set(&cfg, "c-custom-sim-steps", "3"));
     assert(config_set(&cfg, "r-custom-resolution", "12x") && config_set(&cfg, "r-custom-box", "3x"));
@@ -758,6 +760,7 @@ static void test_config(const char *directory)
     assert(custom->resolution == 12 && custom->box == 3 && custom->vsync == R_VSYNC_REQUIRED);
     assert(custom->draw_distance == video_preset(VIDEO_MODERN).draw_distance);
     assert(loaded.custom[TIMING_C].steps == 3 && loaded.custom[TIMING_C].fps == R_FPS_60);
+    assert(loaded.custom[TIMING_C].resolution == 16);
     assert(loaded.view.cells[0].classic && !loaded.view.cells[0].r);
     const VideoProfile *t = &loaded.video[timing_profile(&loaded.view)];
     assert(t->fps == R_FPS_UNCAPPED && t->steps == 8 && t->color == COLOUR_TRUE);
