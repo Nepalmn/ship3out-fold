@@ -146,8 +146,10 @@ layout(location = 8) flat in uint fade_shift;
 layout(location = 6) in vec4 volume;
 #ifdef WEBGPU
 layout(set = 2, binding = 2) uniform texture2D scene_depth; // fragment sampler slot 1
+layout(set = 2, binding = 4) uniform texture2D tile_depth;
 #else
 layout(set = 2, binding = 1) uniform sampler2D scene_depth;
+layout(set = 2, binding = 2) uniform sampler2D tile_depth;
 #endif
 
 // The volume's half depth along this sight line, over the centre's depth.
@@ -165,7 +167,7 @@ float volume_visible(float scene, float half_depth) {
 
 layout(location = 12) flat in vec4 flare;
 
-// Only standalone lights lack a nozzle measurement.
+// Standalone lights and stars without an emitting disc.
 float flare_visible() {
     ivec2 size = textureSize(scene_depth, 0);
     vec2 centre = (flare.xy * vec2(0.5, -0.5) + 0.5) * vec2(size);
@@ -200,7 +202,7 @@ layout(depth_greater) out float gl_FragDepth;
 // contacts that it lies past or within 1% of; 0 if none. Nothing outside that
 // plane may hide it. Crossings at the near end of the depth range are left alone.
 float wall_ratio() {
-    uint first = contact_range & 65535u, end = first + (contact_range >> 16);
+    uint first = contact_range & 65535u, end = first + ((contact_range >> 16) & 255u);
     float nearest = 0.0, limit = 0.97 / gl_FragCoord.z;
     for (uint t = first; t < end; t++) {
         vec4 wall = contacts.plane[t];
@@ -212,6 +214,13 @@ float wall_ratio() {
 }
 #endif
 
+// Reserve the low mantissa bit of D32_FLOAT for visible ship hulls. Track
+// rounds down so reverse-Z can still reject hidden fragments early; model
+// and effect depth already use depth_greater, so round those up instead.
+#if defined(TRACK_SHADOWS) && !defined(D3D12)
+layout(depth_less) out float gl_FragDepth;
+#endif
+
 #if defined(SKY_DRAW) && defined(DEKO3D) && !defined(SKY_EARLY_Z)
 // Keep the regular viewport for clipping on Maxwell. Place the late sky at
 // cleared depth explicitly; nearer opaque pixels still occlude it.
@@ -219,6 +228,9 @@ layout(depth_less) out float gl_FragDepth;
 #endif
 
 void main() {
+#ifdef TRACK_SHADOWS
+    gl_FragDepth = uintBitsToFloat(floatBitsToUint(gl_FragCoord.z) & ~1u);
+#endif
 #if defined(SKY_DRAW) && defined(DEKO3D) && !defined(SKY_EARLY_Z)
     gl_FragDepth = 0.0;
 #endif
@@ -230,6 +242,10 @@ void main() {
     float wall_depth = wall_ratio() * gl_FragCoord.z;
     if (wall_depth > 0.0)
         gl_FragDepth = max(gl_FragCoord.z, 1.005 * wall_depth + 0.015 * gl_FragCoord.z);
+#ifdef MODEL_BLEND
+    uint hull = contact_range >> 31;
+    gl_FragDepth = uintBitsToFloat(((floatBitsToUint(gl_FragDepth) + (1u - hull)) & ~1u) | hull);
+#endif
 #endif
     vec3 color = rgb;
 #if !defined(MODEL_BLEND) && !defined(TRACK_SHADOWS) && !defined(SKY_DRAW)
@@ -246,11 +262,14 @@ void main() {
         if (scene > 0.0) visible *= volume_visible(scene, half_depth);
     }
     if (flare.w > 0.0 && pass.blend != 0u) {
-        if (abs(texcoord.x) < 0.5) visible *= flare_visible();
-        // Clip sharp nozzle rays against the hull. Diffuse halos and
-        // standalone lights remain screen-space additive draws.
-        if (texcoord.x > -0.5) gl_FragDepth = 1.0;
+        if (texcoord.y > 0.5) visible *= flare_visible();
+        // Scenery affects the source, not individual rays. Only a hull
+        // keeps the ordinary depth comparison against the star.
+        if (texcoord.x < 0.5 || (floatBitsToUint(texelFetch(tile_depth, ivec2(gl_FragCoord.xy), 0).r) & 1u) == 0u)
+            gl_FragDepth = 1.0;
     }
+    if (pass.blend == 0u)
+        gl_FragDepth = uintBitsToFloat((floatBitsToUint(gl_FragDepth) + 1u) & ~1u);
 #endif
 #if defined(WEBGPU) && !defined(TRACK_SHADOWS)
     // WGSL requires derivatives before branching on per-primitive state.

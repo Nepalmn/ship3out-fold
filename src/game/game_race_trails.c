@@ -701,9 +701,6 @@ static void scene_ship_exhaust(ShipGame *game, unsigned viewed)
         const bool followed = index == viewed;
         /* Keep the base star even when there is no nozzle disc to sample. */
         if (!scene_trail_visible(race, index, viewed)) continue;
-        const uint32_t key = SCENE_EFFECT_KEY_EXHAUST |
-            (index * SCENE_EXHAUST_LAYERS + SCENE_EXHAUST_FLARE) << 20;
-        ship_scene_floor_contacts(key | SCENE_EXHAUST_FLOOR, ship->section, &race->circuit.circuit);
         const bool halo = (replay || (race_active_racer->destroyed && !race_split_screen)) &&
             ship_racer_type_zero_mode_one(race_racers, index) && (!followed || !(ship->flags & 0x10004));
         const bool flare = !followed || (replay && !(ship->flags & 0x10000));

@@ -13,7 +13,7 @@ struct Pose {
     uint first;
     uint previous;
     float blend;
-    uint flags; // view space, attached shell (32), contact range: first << 8 | count << 16
+    uint flags; // resolved (1), shell (32), contact first << 8 | count << 16, hull bit 24
 };
 layout(set = 0, binding = 0, std430) readonly buffer Points { uvec2 point[]; } points;
 layout(set = 0, binding = 1, std430) readonly buffer Faces { Face face[]; } faces;
@@ -90,6 +90,7 @@ void main() {
     fade_weight = fade != 0u ? (float(fade & 255u) + view.pal_phase) / float((fade >> 8) & 255u) : 0.0;
     fade_shift = fade >> 16;
     contact_range = ((pose.flags >> 8) & 255u) | (pose.flags & 0xff0000u);
+    contact_range |= (pose.flags & (1u << 24)) << 7;
     contact_point = p;
     vec4 clip = vec4(view.scale * p.xy + view.origin * p.z, 1.0, p.z);
     clip.xy = clip.xy * tile.scale + tile.shift * clip.w;

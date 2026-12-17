@@ -395,9 +395,6 @@ enum { SCENE_EXHAUST_FLARE, SCENE_EXHAUST_INNER, SCENE_EXHAUST_OUTER, SCENE_EXHA
        SCENE_EXHAUST_LAYERS };
 /* Four Classic gouraud quads between successive rings of a stepped ribbon. */
 static const uint8_t scene_trail_faces[4][4] = {{4,0,6,2}, {5,1,4,0}, {1,5,3,7}, {3,7,2,6}};
-/* Floor contacts share the flare layer; the low bits distinguish them from
- * the flare's four triangles. */
-enum { SCENE_EXHAUST_FLOOR = 16 };
 
 enum { SCENE_ROAD_GLINTS = 3 };
 typedef struct {

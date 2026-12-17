@@ -65,18 +65,22 @@ void main() {
     if (volume_point.w < 0.0) {
         // Alpha encodes stars 1..15, halos 16..30, or a standalone flare.
         int id = int(round(color.a * 255.0));
-        bool star = id <= 15;
+        bool star = id > 0 && id <= 15;
         uint ship = uint(id - (star ? 1 : 16));
-        texcoord.x = 0.0;
+        // These untextured fans reuse UVs for two independent flags:
+        // clip rays against hulls, and probe the light centre directly.
+        texcoord = vec2(float(star), 1.0);
         if (id != 0 && (view.disks & (1u << ship)) != 0u) {
             float intensity = min(glow.value[view.base + ship].x * 8.0, 1.0);
             rgb *= intensity * (star ? 2.0 : 1.0);
-            clip.xy += view.scale * uv * (intensity - 1.0);
-            texcoord.x = star ? -1.0 : 1.0;
-        } else if (!star) {
-            // No emitting disc. Only the standalone star has a fallback.
+            vec2 shift = uv * (intensity - 1.0);
+            clip.xy += view.scale * shift;
+            contact_point.xy += shift;
+            texcoord.y = 0.0;
+        } else if (id > 15) {
+            // No emitting disc. Only the star has a fallback.
             rgb = vec3(0.0);
-            texcoord.x = 1.0;
+            texcoord.y = 0.0;
         }
     }
 #endif

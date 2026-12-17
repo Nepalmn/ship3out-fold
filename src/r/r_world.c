@@ -45,7 +45,7 @@ typedef struct {
                         1 for particles, which fade out when small, else 0. A flare instead
                         carries its light's centre and, negated, the depth an occluder of
                         that centre must be nearer than */
-    uint32_t contact; /* its walls in RContacts, first | count << 16; 0 for none */
+    uint32_t contact; /* wall first | count << 16 */
 } Vertex;
 
 typedef struct {
@@ -225,7 +225,7 @@ RWorld *r_world_create(SDL_GPUDevice *device, SDL_GPUTextureFormat format)
     SDL_GPUShader *vert = r_shader_create(device, R_SHADER_CODE(r_world_vert), (SDL_GPUShaderCreateInfo){
         .stage = SDL_GPU_SHADERSTAGE_VERTEX, .num_uniform_buffers = 2 });
     SDL_GPUShader *frag = vert ? r_shader_create(device, R_SHADER_CODE(r_world_frag), (SDL_GPUShaderCreateInfo){
-        .stage = SDL_GPU_SHADERSTAGE_FRAGMENT, .num_samplers = 2, .num_uniform_buffers = 3 }) : NULL;
+        .stage = SDL_GPU_SHADERSTAGE_FRAGMENT, .num_samplers = 3, .num_uniform_buffers = 3 }) : NULL;
     SDL_GPUShader *sky_vert = frag ? r_shader_create(device, R_SHADER_CODE(r_sky_vert), (SDL_GPUShaderCreateInfo){
         .stage = SDL_GPU_SHADERSTAGE_VERTEX, .num_uniform_buffers = 2 }) : NULL;
     SDL_GPUShader *sky_frag = sky_vert ? r_shader_create(device, R_SHADER_CODE(r_sky_frag), (SDL_GPUShaderCreateInfo){
@@ -748,8 +748,6 @@ static uint32_t emit_effects(RWorld *r, const DecodedScene *scene, const Decoded
             r_contact_range(&draw->contact_ranges, (src->motion_key & ~63u) | SCENE_PLASMA_FLOOR) : 0;
         const unsigned sub = layer % SCENE_EXHAUST_LAYERS;
         const bool engine = group == SCENE_EFFECT_KEY_EXHAUST && ship < SCENE_SHIP_COUNT;
-        const uint32_t flare_floor = engine && sub == SCENE_EXHAUST_FLARE ?
-            r_contact_range(&draw->contact_ranges, (src->motion_key & 0xfff00000u) | SCENE_EXHAUST_FLOOR) : 0;
         /* A fresh record was drawn at its own substep's pose already. */
         const SceneRacePose *exhaust = group == SCENE_EFFECT_KEY_EXHAUST && !fresh ?
             scene_live_pose(&scene->motion, layer / SCENE_EXHAUST_LAYERS) : NULL;
@@ -887,14 +885,6 @@ static uint32_t emit_effects(RWorld *r, const DecodedScene *scene, const Decoded
             float centre[3] = { corner[0].xyz[0], corner[0].xyz[1], corner[0].xyz[2] };
             if (sprite) {
                 for (unsigned a = 0; a < 3; a++) centre[a] = p[a] * depth_scale;
-                if (flare_floor) {
-                    /* The legacy star keeps its floor-adjusted centre probe. */
-                    float shift[3] = {0};
-                    const uint32_t first = flare_floor & 65535u;
-                    for (uint32_t i = first; i < first + (flare_floor >> 16); ++i)
-                        stand_off(shift, centre, &draw->contacts.plane[i], 128.0f, 6.0f);
-                    for (unsigned a = 0; a < 3; a++) centre[a] += shift[a];
-                }
                 for (unsigned a = 0; a < 2; a++)
                     centre[a] = centre[a] * project->magnify + centre[2] * project->origin[a];
             }
@@ -903,7 +893,7 @@ static uint32_t emit_effects(RWorld *r, const DecodedScene *scene, const Decoded
                 memcpy(corner[k].volume, centre, sizeof centre);
                 corner[k].volume[3] = occluder;
                 /* Untextured additive fans have free alpha and UV fields.
-                 * Scale about the actual socket, not the floor-biased probe.
+                 * Scale about the actual socket.
                  * The orange outer halo changes brightness but not radius. */
                 if (engine && sub <= SCENE_EXHAUST_HOT && src->kind == SCENE_EFFECT_FAN) {
                     draw->flare_ships |= 1u << ship;
@@ -1035,6 +1025,9 @@ static uint32_t emit_effects(RWorld *r, const DecodedScene *scene, const Decoded
             const float key = flare ? -(float)src->corners / SDL_max(depth, 1e-3f) : depth / src->corners;
             r->semi[(*semis)++] = (SemiDraw){ count, n, blend, key, flare ? R_FLARE : R_TRANSIENT };
             draw->flares |= flare;
+            /* Stars test hull pixels at tile resolution, even when the
+             * light centre is sampled from a shared full-picture probe. */
+            draw->soft |= flare && engine && sub == SCENE_EXHAUST_FLARE;
             draw->soft |= volume;
         }
         for (unsigned k = 0; k < n; k++) out[count++] = corner[quad_indices[k]];
@@ -1322,7 +1315,8 @@ static void bind_effects(RWorld *r, SDL_GPURenderPass *pass, SDL_GPUGraphicsPipe
     SDL_BindGPUFragmentSamplers(pass, 0, (SDL_GPUTextureSamplerBinding[]){
         { .texture = r->vram, .sampler = r->sampler },
         { .texture = r->scene_depth, .sampler = r->sampler },
-    }, 2);
+        { .texture = r->scene_depth, .sampler = r->sampler },
+    }, 3);
 }
 
 static void draw_overlays(RWorld *r, SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *pass,

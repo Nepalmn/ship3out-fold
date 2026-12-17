@@ -577,6 +577,7 @@ RModelDraws r_models_view(RModels *r, const DecodedScene *scene, const DecodedVi
             for (unsigned a = 0; a < 3; a++) transform.row[a][3] += lift[ship][a];
         const uint32_t range = hull ? contacts->ship[ship] : r_contact_range(contacts, instance->owner);
         transform.flags |= (range & 255u) << 8 | (range & 0xffff0000u);
+        if (hull) transform.flags |= 1u << 24; /* opaque depth belongs to a ship */
         if (status) transform.flags |= POSE_SHELL;
         poses[pose] = transform;
         /* Depth keys use the CPU copy, not the write-combined staging map. */
