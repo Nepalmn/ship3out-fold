@@ -929,11 +929,12 @@ $(BUILD)/r/r_gpu.o $(BUILD)/r/r_profile.o $(BUILD)/r/r_world.o $(BUILD)/r/r_trac
 $(BUILD)/r/r_world.o $(BUILD)/r/r_track.o $(BUILD)/r/r_gpu.o: CPPFLAGS += -I$(BUILD)/r
 $(BUILD)/r/r_world.o: $(BUILD)/r/r_world_vert.h $(BUILD)/r/r_world_frag.h $(BUILD)/r/r_track_vert.h \
     $(BUILD)/r/r_track_frag.h $(BUILD)/r/r_model_vert.h $(BUILD)/r/r_model_frag.h
-$(BUILD)/r/r_world.o: $(BUILD)/r/r_sky_vert.h $(BUILD)/r/r_sky_frag.h
+$(BUILD)/r/r_world.o: $(BUILD)/r/r_sky_vert.h $(BUILD)/r/r_sky_frag.h $(BUILD)/r/r_add_vert.h $(BUILD)/r/r_glow.h
 $(BUILD)/r/r_track.o: $(BUILD)/r/r_track_indices.h
 $(BUILD)/r/r_gpu.o: $(BUILD)/r/r_box_vert.h $(BUILD)/r/r_box_frag.h $(BUILD)/r/r_box_compute.h
 R_SHADER_HEADERS := $(addprefix $(BUILD)/r/,r_box_vert.h r_box_frag.h r_box_compute.h r_world_vert.h r_world_frag.h \
-    r_track_vert.h r_track_frag.h r_model_vert.h r_model_frag.h r_sky_vert.h r_sky_frag.h r_track_indices.h)
+    r_track_vert.h r_track_frag.h r_model_vert.h r_model_frag.h r_sky_vert.h r_sky_frag.h r_track_indices.h \
+    r_add_vert.h r_glow.h)
 # The Switch's late sky takes its depth from the vertex shader (r_world.c).
 ifneq ($(findstring aarch64-none-elf,$(CC)),)
 R_SHADER_HEADERS += $(addprefix $(BUILD)/r/,r_sky_early_vert.h r_sky_early_frag.h)
@@ -965,8 +966,7 @@ $(R_SHADER_STAMP): r-shader-formats | $(BUILD)/r
 	@printf '%s\n' '$(strip $(R_SHADER_CROSS))' | cmp -s - $@ || printf '%s\n' '$(strip $(R_SHADER_CROSS))' > $@
 $(filter %_vert.h,$(R_SHADER_HEADERS)): R_SHADER_STAGE := vertex
 $(filter %_frag.h,$(R_SHADER_HEADERS)): R_SHADER_STAGE := fragment
-$(BUILD)/r/r_track_indices.h: R_SHADER_STAGE := compute
-$(BUILD)/r/r_box_compute.h: R_SHADER_STAGE := compute
+$(BUILD)/r/r_track_indices.h $(BUILD)/r/r_box_compute.h $(BUILD)/r/r_glow.h: R_SHADER_STAGE := compute
 # format (msl or dxil): translate $@.spv, or $@.<format>.spv compiled with
 # R_SHADER_FLAGS_<format>, and append it as <name>_<format>.
 # DXC's warnings on SPIRV-Cross's HLSL show only when translation fails.
@@ -1002,6 +1002,9 @@ R_SHADER_COMPILE ?= $(GLSLC) -O $(R_SHADER_FLAGS) $(filter %.vert %.frag %.comp,
 $(BUILD)/r/r_box_vert.h: src/r/r_box.vert
 $(BUILD)/r/r_box_frag.h: src/r/r_box.frag
 $(BUILD)/r/r_box_compute.h: src/r/r_box_compute.comp
+$(BUILD)/r/r_glow.h: src/r/r_glow.comp
+$(BUILD)/r/r_add_vert.h: src/r/r_world.vert
+$(BUILD)/r/r_add_vert.h: R_SHADER_FLAGS += -DADDITIVE_DRAW
 $(BUILD)/r/r_world_vert.h: src/r/r_world.vert
 $(BUILD)/r/r_world_frag.h: src/r/r_world.frag
 $(BUILD)/r/r_track_vert.h: src/r/r_track.vert

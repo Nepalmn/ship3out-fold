@@ -7,11 +7,15 @@ layout(location = 3) in uint material;
 layout(location = 4) in vec4 volume_point;
 layout(location = 5) in uint contact;
 #endif
+#ifdef ADDITIVE_DRAW
+layout(set = 0, binding = 0, std430) readonly buffer History { vec4 value[]; } glow;
+#endif
 
 layout(set = 1, binding = 0, std140) uniform View {
     vec2 scale;
     vec2 origin;
     float max_depth;
+    uint disks, base;
 } view;
 layout(set = 1, binding = 1, std140) uniform Tile { vec2 scale, shift; } tile;
 
@@ -57,6 +61,25 @@ void main() {
         // SDL GPU clip space has depth 0..1. Reverse Z and use an infinite far plane.
         clip = vec4(view.scale * position.xy + view.origin * position.z, 1.0, position.z);
     }
+#ifdef ADDITIVE_DRAW
+    if (volume_point.w < 0.0) {
+        // Alpha encodes stars 1..15, halos 16..30, or a standalone flare.
+        int id = int(round(color.a * 255.0));
+        bool star = id <= 15;
+        uint ship = uint(id - (star ? 1 : 16));
+        texcoord.x = 0.0;
+        if (id != 0 && (view.disks & (1u << ship)) != 0u) {
+            float intensity = min(glow.value[view.base + ship].x * 8.0, 1.0);
+            rgb *= intensity * (star ? 2.0 : 1.0);
+            clip.xy += view.scale * uv * (intensity - 1.0);
+            texcoord.x = star ? -1.0 : 1.0;
+        } else if (!star) {
+            // No emitting disc. Only the standalone star has a fallback.
+            rgb = vec3(0.0);
+            texcoord.x = 1.0;
+        }
+    }
+#endif
     clip.xy = clip.xy * tile.scale + tile.shift * clip.w;
 #ifdef SKY_EARLY_Z
     // The late sky at cleared depth, reverse Z's far value: only untouched

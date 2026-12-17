@@ -699,8 +699,7 @@ static void scene_ship_exhaust(ShipGame *game, unsigned viewed)
         const unsigned index = race->grid_order[i];
         const Ship *ship = &race_ships[index];
         const bool followed = index == viewed;
-        /* Replay needs the same base flare on the followed ship even when
-         * its tiny Classic glow box contains no lit pixels. */
+        /* Keep the base star even when there is no nozzle disc to sample. */
         if (!scene_trail_visible(race, index, viewed)) continue;
         const uint32_t key = SCENE_EFFECT_KEY_EXHAUST |
             (index * SCENE_EXHAUST_LAYERS + SCENE_EXHAUST_FLARE) << 20;
@@ -716,9 +715,6 @@ static void scene_ship_exhaust(ShipGame *game, unsigned viewed)
         const CVECTOR color = {rgb, rgb >> 8, rgb >> 16, 0};
         const int32_t size = replay || race_active_racer->destroyed ? 128 : 144;
         const unsigned output = SHIP_FLARE_SCENE | (followed ? SHIP_FLARE_SOCKET : 0);
-        /* Only R uses an unconditional halo with depth-based visibility. */
-        if (halo && !ship_scene_classic)
-            ship_effect_halo(&race->effects, index, &center, color, 255, game->presentation.page, output);
         if (flare && !(ship_scene_classic && halo)) {
             ship_scene_exhaust_begin(index, SCENE_EXHAUST_FLARE);
             ship_effect_flare(&race->effects, &center, size, color, 128, output);
@@ -730,6 +726,9 @@ static void scene_ship_exhaust(ShipGame *game, unsigned viewed)
                 race_track_glow(game, &race->effects, index, viewed, &center, color);
             }
         }
+        /* Equal-depth fans draw in submission order: star, then halo. */
+        if (halo && !ship_scene_classic)
+            ship_effect_halo(&race->effects, index, &center, color, 255, game->presentation.page, output);
         const RacerResetBlock *block = &race->scene_trails[index];
         if (block->entries[block->value].flag && !followed && !race_split_screen &&
             ship_scene_in_range(ship->pos.vx, ship->pos.vy, ship->pos.vz)) {

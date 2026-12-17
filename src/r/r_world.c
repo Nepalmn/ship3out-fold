@@ -4,6 +4,8 @@
 #include "r_track.h"
 #include "r_models.h"
 #include "r_shader.h"
+#include "r_add_vert.h"
+#include "r_glow.h"
 #include "r_model_frag.h"
 #include "r_sky_frag.h"
 #include "r_sky_vert.h"
@@ -64,8 +66,17 @@ typedef struct {
 
 typedef struct {
     float projection[4];
-    float max_depth, pad[3];
+    float max_depth;
+    uint32_t disks, base;
+    float retain;
 } WorldCamera;
+
+typedef struct { float centre[4], u[4], v[4]; } RDisk;
+typedef struct {
+    WorldCamera camera;
+    float clip[4];
+    RDisk disk[SCENE_SHIP_COUNT];
+} RGlowProbe;
 
 typedef struct {
     float center[4], across[4], along[4];
@@ -83,7 +94,8 @@ typedef struct { float sx, sy, x, y; } OverlayMap;
 
 typedef struct {
     SDL_Rect clip;
-    WorldCamera world_camera, sky_camera;
+    WorldCamera sky_camera;
+    RGlowProbe glow;
     RTrackCamera track_camera;
     RRoadLighting road;
     RTrackRange track;
@@ -106,9 +118,7 @@ typedef struct {
     size_t semi_first, semi_end;
     bool soft; /* translucent smoke, fire or flares read the opaque depth */
     bool flares;
-    float disk_clip[4];
-    /* One area-weighted tap per triangle of the white emitting disk. */
-    float disk[SCENE_SHIP_COUNT][12][4];
+    uint32_t flare_ships;
     uint8_t attachment_clear[3]; /* non-black only for a full-raster solo view */
     size_t overlay_first, overlay_front, overlay_end;
     OverlayMap layout[R_LAYOUT_COUNT];
@@ -122,6 +132,11 @@ struct RWorld {
     SDL_GPUTextureFormat format;
     int probe_w, probe_h;
     SDL_GPUSampler *sampler;
+    SDL_GPUComputePipeline *glow;
+    SDL_GPUBuffer *glow_history;
+    uint64_t glow_epoch;
+    uint32_t glow_generation, glow_serial, glow_disks[SCENE_VIEWS_MAX];
+    float glow_phase;
     SDL_GPUGraphicsPipeline *pipeline[R_PIPELINES];
     SDL_GPUGraphicsPipeline *sky;
 #ifdef __SWITCH__
@@ -223,7 +238,9 @@ RWorld *r_world_create(SDL_GPUDevice *device, SDL_GPUTextureFormat format)
         .stage = SDL_GPU_SHADERSTAGE_VERTEX, .num_storage_buffers = 3, .num_uniform_buffers = 2 }) : NULL;
     SDL_GPUShader *model_frag = model_vert ? r_shader_create(device, R_SHADER_CODE(r_model_frag), (SDL_GPUShaderCreateInfo){
         .stage = SDL_GPU_SHADERSTAGE_FRAGMENT, .num_samplers = 2, .num_uniform_buffers = 3 }) : NULL;
-    bool ok = model_frag &&
+    SDL_GPUShader *add_vert = model_frag ? r_shader_create(device, R_SHADER_CODE(r_add_vert), (SDL_GPUShaderCreateInfo){
+        .stage = SDL_GPU_SHADERSTAGE_VERTEX, .num_storage_buffers = 1, .num_uniform_buffers = 2 }) : NULL;
+    bool ok = add_vert &&
               (r->sky = make_pipeline(r, sky_vert, sky_frag, format, R_SKY, R_TRANSIENT));
 #ifdef __SWITCH__
     if (ok) {
@@ -239,7 +256,7 @@ RWorld *r_world_create(SDL_GPUDevice *device, SDL_GPUTextureFormat format)
     }
 #endif
     for (unsigned i = 0; i < R_PIPELINES && ok; i++)
-        ok = (r->pipeline[i] = make_pipeline(r, vert, frag, format, i, R_TRANSIENT)) != NULL;
+        ok = (r->pipeline[i] = make_pipeline(r, i == R_ADD ? add_vert : vert, frag, format, i, R_TRANSIENT)) != NULL;
     for (unsigned i = 0; i < R_BACKGROUND && ok; i++)
         ok = (r->resident[R_TRACK][i] = make_pipeline(r, track_vert, track_frag, format, i, R_TRACK)) &&
              (r->resident[R_MODEL][i] = make_pipeline(r, model_vert, model_frag, format, i, R_MODEL));
@@ -248,6 +265,7 @@ RWorld *r_world_create(SDL_GPUDevice *device, SDL_GPUTextureFormat format)
         !strcmp(SDL_GetGPUDeviceDriver(device), "vulkan"))
         r->coverage = make_pipeline(r, vert, frag, format, R_BACKGROUND_COVERAGE, R_TRANSIENT);
     /* OPAQUE DIAGNOSTIC END */
+    if (add_vert) SDL_ReleaseGPUShader(device, add_vert);
     if (model_frag) SDL_ReleaseGPUShader(device, model_frag);
     if (model_vert) SDL_ReleaseGPUShader(device, model_vert);
     if (track_frag) SDL_ReleaseGPUShader(device, track_frag);
@@ -259,6 +277,17 @@ RWorld *r_world_create(SDL_GPUDevice *device, SDL_GPUTextureFormat format)
     if (!ok) goto fail;
     if (!(r->track = r_track_create(device))) goto fail;
     if (!(r->models = r_models_create(device))) goto fail;
+    const RShaderCode *code = r_shader_code(device, R_SHADER_CODE(r_glow));
+    r->glow = SDL_CreateGPUComputePipeline(device, &(SDL_GPUComputePipelineCreateInfo){
+        .code = code->code, .code_size = code->size, .entrypoint = code->entrypoint, .format = code->format,
+        .num_samplers = 1, .num_readwrite_storage_buffers = 1, .num_uniform_buffers = 1,
+        .threadcount_x = 32, .threadcount_y = 1, .threadcount_z = 1 });
+    if (!r->glow) goto fail;
+    r->glow_history = SDL_CreateGPUBuffer(device, &(SDL_GPUBufferCreateInfo){
+        .usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE |
+                 SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ,
+        .size = SCENE_VIEWS_MAX * SCENE_SHIP_COUNT * 4 * sizeof(float) });
+    if (!r->glow_history) goto fail;
     r->vram = SDL_CreateGPUTexture(device, &(SDL_GPUTextureCreateInfo){
         .type = SDL_GPU_TEXTURETYPE_2D, .format = SDL_GPU_TEXTUREFORMAT_R16_UINT, .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER,
         .width = SCENE_VRAM_W, .height = SCENE_VRAM_H, .layer_count_or_depth = 1, .num_levels = 1 });
@@ -291,6 +320,8 @@ void r_world_destroy(RWorld *r)
     if (r->probe_color) SDL_ReleaseGPUTexture(r->device, r->probe_color);
     if (r->probe_depth) SDL_ReleaseGPUTexture(r->device, r->probe_depth);
     if (r->sampler) SDL_ReleaseGPUSampler(r->device, r->sampler);
+    if (r->glow) SDL_ReleaseGPUComputePipeline(r->device, r->glow);
+    if (r->glow_history) SDL_ReleaseGPUBuffer(r->device, r->glow_history);
     if (r->vertices) SDL_ReleaseGPUBuffer(r->device, r->vertices);
     if (r->vertex_upload) SDL_ReleaseGPUTransferBuffer(r->device, r->vertex_upload);
     if (r->vram_upload) SDL_ReleaseGPUTransferBuffer(r->device, r->vram_upload);
@@ -839,34 +870,19 @@ static uint32_t emit_effects(RWorld *r, const DecodedScene *scene, const Decoded
             depth += corner[k].xyz[2];
         }
         const unsigned face = src->motion_key & 0xfffffu;
-        if (engine && sub == SCENE_EXHAUST_CORE && face < 12 && src->kind == SCENE_EFFECT_POLY) {
-            /* glow_box emits the white nozzle first, then its larger colored
-             * skirt. Sample the former at three staggered radii, not the
-             * camera-facing halo. Each tap uses its own projected depth. */
-            const float *a = corner[0].xyz, *b = corner[1].xyz, *c = corner[2].xyz;
-            static const float radius[] = {0.408248f, 0.707107f, 0.912871f};
-            const float t = radius[face % 3] * 0.5f;
-            const float z = a[2] + t * ((b[2] - a[2]) + (c[2] - a[2]));
-            float *tap = draw->disk[ship][face];
-            tap[2] = -1; /* clipped points must not sample a neighboring view */
-            tap[3] = 0;
-            if (z >= 1) {
-                const float *proj = draw->world_camera.projection;
-                for (unsigned k = 0; k < 2; k++) {
-                    const float q = a[k] + t * ((b[k] - a[k]) + (c[k] - a[k]));
-                    tap[k] = 0.5f + (k ? -0.5f : 0.5f) * (proj[k] * q / z + proj[k + 2]);
-                }
-                /* Perspective area of equal-area patches scales as 1/z³. */
-                tap[3] = 1.0f / (z * z * z);
-                if (tap[0] >= draw->disk_clip[0] && tap[0] < draw->disk_clip[2] &&
-                    tap[1] >= draw->disk_clip[1] && tap[1] < draw->disk_clip[3]) {
-                    tap[2] = draw->world_camera.max_depth / z;
-                }
+        if (engine && sub == SCENE_EXHAUST_CORE && (face == 0 || face == 3) && src->kind == SCENE_EFFECT_POLY) {
+            /* The first fan is the solid white disc. Its first and fourth
+             * spokes span the nozzle plane, including live pitch and lift. */
+            RDisk *disk = &draw->glow.disk[ship];
+            float *axis = face ? disk->v : disk->u;
+            for (unsigned a = 0; a < 3; ++a) {
+                disk->centre[a] = corner[0].xyz[a];
+                axis[a] = corner[1].xyz[a] - corner[0].xyz[a];
             }
+            draw->glow.camera.disks |= 1u << ship;
         }
-        /* Quake 3 flares: R depth tests the light's centre, not the star's
-         * pixels, and scales the whole star by how much of it is open. Its own
-         * engine may be up to 64 GTE units in front of the centre. */
+        /* Standalone flares probe the light's centre with 64 GTE units
+         * of clearance. A nozzle disc supplies its own brightness taps. */
         if (src->space & SCENE_EFFECT_FLARE) {
             float centre[3] = { corner[0].xyz[0], corner[0].xyz[1], corner[0].xyz[2] };
             if (sprite) {
@@ -886,8 +902,16 @@ static uint32_t emit_effects(RWorld *r, const DecodedScene *scene, const Decoded
             for (unsigned k = 0; k < src->corners; k++) {
                 memcpy(corner[k].volume, centre, sizeof centre);
                 corner[k].volume[3] = occluder;
-                corner[k].uv[0] = engine && sub >= SCENE_EXHAUST_INNER && sub <= SCENE_EXHAUST_HOT ?
-                    ship + 1 : 0;
+                /* Untextured additive fans have free alpha and UV fields.
+                 * Scale about the actual socket, not the floor-biased probe.
+                 * The orange outer halo changes brightness but not radius. */
+                if (engine && sub <= SCENE_EXHAUST_HOT && src->kind == SCENE_EFFECT_FAN) {
+                    draw->flare_ships |= 1u << ship;
+                    corner[k].color[3] = ship + 1 + (sub == SCENE_EXHAUST_FLARE ? 0 : SCENE_SHIP_COUNT);
+                    for (unsigned a = 0; a < 2; ++a)
+                        corner[k].uv[a] = sub == SCENE_EXHAUST_OUTER ? 0 :
+                            (pulse ? shape[k][a] : src->sprite.offset[k][a]) * project->magnify * depth_scale;
+                }
             }
         }
         if (sprite && corner[0].xyz[2] < 1.0f) continue;
@@ -1370,10 +1394,11 @@ static uint32_t emit(RWorld *r, const DecodedScene *scene, Vertex *out, DrawView
         const int bottom = (SDL_clamp(y + view->clip[3], 0, height) * h + height / 2) / height;
         if (right <= left || bottom <= top) continue;
         draw->clip = (SDL_Rect){ left, top, right - left, bottom - top };
-        draw->disk_clip[0] = (float)left / w;
-        draw->disk_clip[1] = (float)top / h;
-        draw->disk_clip[2] = (float)right / w;
-        draw->disk_clip[3] = (float)bottom / h;
+        draw->glow.clip[0] = (float)left / w;
+        draw->glow.clip[1] = (float)top / h;
+        draw->glow.clip[2] = (float)right / w;
+        draw->glow.clip[3] = (float)bottom / h;
+        draw->glow.camera.base = v * SCENE_SHIP_COUNT;
         draw->layout[SCENE_LAYOUT_SCREEN] = (OverlayMap){ 1, 1, 0, 0 };
         {
             const float x0 = SDL_clamp(x, 0, width) * sx - 1;
@@ -1401,8 +1426,8 @@ static uint32_t emit(RWorld *r, const DecodedScene *scene, Vertex *out, DrawView
         draw->track = r_track_range(r->track, v);
         RTrackCamera *camera = &draw->track_camera;
         const OverlayMap *projected = &draw->layout[R_LAYOUT_PROJECTED];
-        projection(draw->world_camera.projection, view->screen, view->geometry, view, field, width, height, projected);
-        memcpy(camera->projection, draw->world_camera.projection, sizeof camera->projection);
+        projection(draw->glow.camera.projection, view->screen, view->geometry, view, field, width, height, projected);
+        memcpy(camera->projection, draw->glow.camera.projection, sizeof camera->projection);
         for (unsigned a = 0; a < 3; a++) {
             camera->origin[a] = view->position[a];
             for (unsigned k = 0; k < 3; k++) camera->row[a][k] = rotation[a * 3 + k];
@@ -1499,7 +1524,7 @@ static uint32_t emit(RWorld *r, const DecodedScene *scene, Vertex *out, DrawView
                 lift[a] = row[0] * x + row[1] * y + row[2] * z;
             }
         }
-        draw->world_camera.max_depth = draw->models.cockpit.count ? 0.5f : 1.0f;
+        draw->glow.camera.max_depth = draw->models.cockpit.count ? 0.5f : 1.0f;
         r_profile_cpu(profile, R_CPU_TRACK_MODELS, models_started);
         RRoadGlints glints = {0};
         count = emit_effects(r, scene, rv, view, rotation, live_view, out, count, &semis, (float)blend, draw,
@@ -1508,6 +1533,7 @@ static uint32_t emit(RWorld *r, const DecodedScene *scene, Vertex *out, DrawView
             count = emit_effects(r, scene, rv, view, rotation, live_view, out, count, &semis, (float)blend, draw,
                                  scene->step_effects, scene->step_effect_cameras,
                                  scene->step_first[rv->view.view], scene->step_end[rv->view.view], true, &glints);
+        draw->glow.camera.disks &= draw->flare_ships;
         count = emit_road_glints(r, scene, view, rotation, out, count, &semis, (float)blend, &glints);
         draw->sky = count;
         float sky_matrix[2][3][4];
@@ -1581,8 +1607,9 @@ static void bind_world(RWorld *r, SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *
         SDL_PushGPUVertexUniformData(cmd, 0, &view->model_camera, sizeof view->model_camera);
     } else {
         bind_effects(r, pass, r->pipeline[blend]);
+        if (blend == R_ADD) SDL_BindGPUVertexStorageBuffers(pass, 0, &r->glow_history, 1);
         SDL_BindGPUVertexBuffers(pass, 0, &(SDL_GPUBufferBinding){ .buffer = r->vertices }, 1);
-        SDL_PushGPUVertexUniformData(cmd, 0, &view->world_camera, sizeof view->world_camera);
+        SDL_PushGPUVertexUniformData(cmd, 0, &view->glow.camera, sizeof view->glow.camera);
     }
 }
 
@@ -1597,8 +1624,6 @@ static void draw_semis(RWorld *r, SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *
             geometry = semi->geometry;
             material.blend = semi->blend;
             bind_world(r, cmd, pass, target, view, geometry, material.blend);
-            if (geometry == R_FLARE)
-                SDL_PushGPUFragmentUniformData(cmd, 1, view->disk, sizeof view->disk);
             if (geometry == R_FLARE && (target->w > target->tile_w || target->h > target->tile_h))
                 SDL_BindGPUFragmentSamplers(pass, 1, &(SDL_GPUTextureSamplerBinding){
                     .texture = r->probe_depth, .sampler = r->sampler }, 1);
@@ -1607,6 +1632,28 @@ static void draw_semis(RWorld *r, SDL_GPUCommandBuffer *cmd, SDL_GPURenderPass *
         if (geometry != R_TRANSIENT && geometry != R_FLARE) SDL_DrawGPUIndexedPrimitives(pass, semi->count, 1, semi->first, 0, 0);
         else SDL_DrawGPUPrimitives(pass, semi->count, 1, semi->first, 0);
     }
+}
+
+/* The opaque picture is shared by every layer and, for tiled output, every
+ * tile. Never cycle the buffer: each workgroup updates its own history. */
+static void sample_glows(RWorld *r, SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *depth,
+                         const DrawView *draws, unsigned views)
+{
+    SDL_GPUComputePass *pass = NULL;
+    for (unsigned v = 0; v < views; ++v) {
+        const RGlowProbe *probe = &draws[v].glow;
+        if (!probe->camera.disks) continue;
+        if (!pass) {
+            pass = SDL_BeginGPUComputePass(cmd, NULL, 0,
+                &(SDL_GPUStorageBufferReadWriteBinding){ .buffer = r->glow_history }, 1);
+            SDL_BindGPUComputePipeline(pass, r->glow);
+            SDL_BindGPUComputeSamplers(pass, 0, &(SDL_GPUTextureSamplerBinding){
+                .texture = depth, .sampler = r->sampler }, 1);
+        }
+        SDL_PushGPUComputeUniformData(cmd, 0, probe, sizeof *probe);
+        SDL_DispatchGPUCompute(pass, SCENE_SHIP_COUNT, 1, 1);
+    }
+    if (pass) SDL_EndGPUComputePass(pass);
 }
 
 typedef enum { R_DEPTH_UNUSED, R_DEPTH_COPY, R_DEPTH_READ_ONLY, R_DEPTH_PROBE } RDepthMode;
@@ -1755,12 +1802,31 @@ bool r_world_draw(RWorld *r, SDL_GPUCommandBuffer *cmd, const RWorldTarget *targ
     }
     r_track_expand(r->track, cmd);
     r_profile_cpu(profile, R_CPU_UPLOAD, started);
+    /* One half-life per PAL tick, not per presented frame. Repeated frames
+     * keep their value; a new scene, view or nozzle starts with this sample. */
+    const float phase = scene->motion.steps > 1 ? (float)scene->motion.phase / scene->motion.steps : (float)blend;
+    const float elapsed = (float)(scene->held - r->glow_serial) + (phase - r->glow_phase);
+    const bool continuous = scene->resource_epoch == r->glow_epoch && scene->generation == r->glow_generation &&
+                            elapsed >= 0 && elapsed < 8;
+    const float retain = continuous && elapsed > 0 ? SDL_powf(0.5f, elapsed) : continuous;
+    for (unsigned v = 0; v < SCENE_VIEWS_MAX; ++v) {
+        RGlowProbe *probe = &draws[v].glow;
+        probe->camera.retain = retain;
+        for (unsigned mask = probe->camera.disks & r->glow_disks[v]; mask; mask &= mask - 1)
+            probe->disk[__builtin_ctz(mask)].centre[3] = 1;
+        r->glow_disks[v] = probe->camera.disks;
+    }
+    r->glow_serial = scene->held;
+    r->glow_phase = phase;
+    r->glow_generation = scene->generation;
+    r->glow_epoch = scene->resource_epoch;
     if (shared_probe) {
         RWorldTarget probe = *target;
         probe.texture = r->probe_color;
         probe.depth = r->probe_depth;
         draw_tile(r, cmd, &probe, scene, draws, (SDL_Rect){ 0, 0, width, height },
                   width, height, R_DEPTH_PROBE, coverage_vertex);
+        sample_glows(r, cmd, r->probe_depth, draws, scene->view_count);
     }
     /* Re-use the recorded draw list and the physical colour/depth attachments.
      * Tiles start on resolve-pixel boundaries and do not overlap. */
@@ -1923,7 +1989,7 @@ static void draw_tile(RWorld *r, SDL_GPUCommandBuffer *cmd, const RWorldTarget *
             clip->x -= tile.x;
             clip->y -= tile.y;
         }
-        SDL_SetGPUViewport(pass, &(SDL_GPUViewport){ .w = tile.w, .h = tile.h, .max_depth = draw->world_camera.max_depth });
+        SDL_SetGPUViewport(pass, &(SDL_GPUViewport){ .w = tile.w, .h = tile.h, .max_depth = draw->glow.camera.max_depth });
         SDL_SetGPUScissor(pass, clip);
         FragmentPass material = { 0 };
         bind_effects(r, pass, r->pipeline[R_BACKGROUND]);
@@ -1969,7 +2035,7 @@ static void draw_tile(RWorld *r, SDL_GPUCommandBuffer *cmd, const RWorldTarget *
         const DrawView *draw = &draws[v];
         if (!draw->clip.w) continue;
         const RModelRange all = draw->models.all, cockpit = draw->models.cockpit;
-        SDL_SetGPUViewport(pass, &(SDL_GPUViewport){ .w = tile.w, .h = tile.h, .max_depth = draw->world_camera.max_depth });
+        SDL_SetGPUViewport(pass, &(SDL_GPUViewport){ .w = tile.w, .h = tile.h, .max_depth = draw->glow.camera.max_depth });
         SDL_SetGPUScissor(pass, &clips[v]);
         SDL_PushGPUFragmentUniformData(cmd, 0, &(FragmentPass){ 0 }, sizeof(FragmentPass));
         SDL_PushGPUFragmentUniformData(cmd, 2, &draw->contacts, sizeof draw->contacts);
@@ -2025,6 +2091,8 @@ static void draw_tile(RWorld *r, SDL_GPUCommandBuffer *cmd, const RWorldTarget *
         SDL_EndGPURenderPass(pass);
         if (!read_only) copy_depth(cmd, target, inactive_depth);
         else r->scene_depth = target->depth;
+        if (w <= target->tile_w && h <= target->tile_h)
+            sample_glows(r, cmd, r->scene_depth, draws, scene->view_count);
     }
     r_profile_gpu_stage(target->profile, R_GPU_TRANSPARENCY);
     if (soft) pass = load_world_pass(cmd, target, read_only);
@@ -2033,7 +2101,7 @@ static void draw_tile(RWorld *r, SDL_GPUCommandBuffer *cmd, const RWorldTarget *
         if (!draw->clip.w) continue;
         const SDL_Rect *clip = &clips[v];
         const RModelRange cockpit = draw->models.cockpit;
-        SDL_GPUViewport viewport = { .w = tile.w, .h = tile.h, .max_depth = draw->world_camera.max_depth };
+        SDL_GPUViewport viewport = { .w = tile.w, .h = tile.h, .max_depth = draw->glow.camera.max_depth };
         SDL_SetGPUViewport(pass, &viewport);
         SDL_SetGPUScissor(pass, clip);
         SDL_PushGPUFragmentUniformData(cmd, 2, &draw->contacts, sizeof draw->contacts);

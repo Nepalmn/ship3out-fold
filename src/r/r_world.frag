@@ -164,30 +164,10 @@ float volume_visible(float scene, float half_depth) {
 }
 
 layout(location = 12) flat in vec4 flare;
-layout(set = 3, binding = 1, std140) uniform Emitters { vec4 tap[15 * 12]; } emitters;
 
-// Quake 3 flares: the light's centre is depth tested, not the star's pixels.
-// The share of its light ball (taps on a disc at half its radius, all on
-// the centre pixel when that is smaller) that the opaque scene leaves open
-// scales the whole star. The depth source covers the whole frame even when
-// the color target is tiled. Never switch to the current fragment's depth.
+// Only standalone lights lack a nozzle measurement.
 float flare_visible() {
     ivec2 size = textureSize(scene_depth, 0);
-    // Replay exhaust: resolve visibility of the emitting face, independent
-    // of where on the halo this fragment lands. No world-space depth bias.
-    int ship = int(round(texcoord.x)) - 1;
-    if (ship >= 0 && ship < 15) {
-        int first = ship * 12;
-        float open = 0.0, total = 0.0;
-        for (int i = 0; i < 12; ++i) {
-            vec4 p = emitters.tap[first + i];
-            total += p.w;
-            if (p.w <= 0.0 || p.z < 0.0) continue;
-            ivec2 at = min(ivec2(p.xy * vec2(size)), size - 1);
-            if (texelFetch(scene_depth, at, 0).r <= p.z * 1.000001) open += p.w;
-        }
-        return total > 0.0 ? open / total : 0.0;
-    }
     vec2 centre = (flare.xy * vec2(0.5, -0.5) + 0.5) * vec2(size);
     float spacing = flare.w * 0.5 * float(size.y);
     float open = 0.0, taps = 0.0;
@@ -251,6 +231,7 @@ void main() {
     if (wall_depth > 0.0)
         gl_FragDepth = max(gl_FragCoord.z, 1.005 * wall_depth + 0.015 * gl_FragCoord.z);
 #endif
+    vec3 color = rgb;
 #if !defined(MODEL_BLEND) && !defined(TRACK_SHADOWS) && !defined(SKY_DRAW)
     // Smoke and fire test depth at the front of their volume. Translucent
     // ones fade into geometry inside it. Particles fade out from 12 to 8
@@ -265,9 +246,10 @@ void main() {
         if (scene > 0.0) visible *= volume_visible(scene, half_depth);
     }
     if (flare.w > 0.0 && pass.blend != 0u) {
-        visible *= flare_visible();
-        // Effects don't write depth, and the cockpit draws after them.
-        gl_FragDepth = 1.0;
+        if (abs(texcoord.x) < 0.5) visible *= flare_visible();
+        // Clip sharp nozzle rays against the hull. Diffuse halos and
+        // standalone lights remain screen-space additive draws.
+        if (texcoord.x > -0.5) gl_FragDepth = 1.0;
     }
 #endif
 #if defined(WEBGPU) && !defined(TRACK_SHADOWS)
@@ -309,7 +291,6 @@ void main() {
     const uint RAW = 1u << 28;
     if ((state & CULL) != 0u && !gl_FrontFacing) discard;
     bool semi = (state & SEMI) != 0u;
-    vec3 color = rgb;
     if ((state & TEXTURED) != 0u) {
         vec2 nearest = floor(sample_at + 0.5);
         ivec2 uv = ivec2(nearest) & 255;
