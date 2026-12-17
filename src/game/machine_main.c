@@ -53,6 +53,7 @@ static ShipGame game;
 static const MachineLink *thread_link; /* NULL in a process of its own */
 static LinkPhase phase;
 static bool semantic_enabled;
+static uint32_t race_view;
 static uint32_t boot_music_seed;
 static LinkRaceSetup race_to_play, race_to_record;
 static ShipTrial *race_ghost;
@@ -570,6 +571,10 @@ static bool race_main(bool park, bool late)
         const uint32_t second = update == 1 ? race_second : LINK_SECOND_NONE;
         if (second == LINK_SECOND_SAMPLE) ship_psyz_advance_to(ship_psyz_clock()->next_field);
         if (semantic_enabled) semantic_native_sample(&game, SEM_AT_UPDATE);
+        /* Latch presentation for the entire update, even across a VBlank. */
+        game.race_menu.director = (race_view & LINK_RACE_DIRECTOR) != 0;
+        game.race.retail_director = semantic_enabled && game.race_menu.director;
+        game.race_menu.hide_hud = (race_view & LINK_RACE_HIDE_HUD) != 0;
         if (second == LINK_SECOND_CLOCK) ship_psyz_advance_to(ship_psyz_clock()->next_field);
         if ((dev_bits & DEV_AUTOPILOT || DEV_PICKUP(dev_bits)) && !fixed_race_enabled()) dev_autopilot(); /* dev: */
         if (dev_bits & DEV_RESCUE && !fixed_race_enabled()) dev_rescue(); /* dev: */
@@ -631,16 +636,19 @@ static bool race_main(bool park, bool late)
         game.frame.fast_menu = game.frame.pause_menu &&
                                (game.port_settings.values.flags & LINK_SETTINGS_FAST_MENU);
         bool drawn = false;
-        game.race.director = game.race_menu.director;
+        game.race.director = game.race_menu.director && !game.race.retail_director;
         if (game.race.director) ship_game_watch_draw(&game, true);
         for (int32_t i = 0; i < race_racer_count; ++i) {
             if (race_racers[i].local_view_slot == 0) continue;
             ship_game_race_view_begin(&game);
             ship_game_race_view_prepare(&game, i);
+            Ship *viewed = &race_ships[race_racers[i].ship_index];
+            const uint32_t cockpit = viewed->flags & 0x10004u;
+            if (game.race.retail_director) viewed->flags &= ~0x10004u;
             /* A retained Legacy picture needs the previous pages for glow
              * sampling. Replaying its commands later cannot recover a missing
              * flare. Classic without a Legacy consumer samples its own pages. */
-            const bool glow_view = game.race.playback_mode == 2 || game.race.director ||
+            const bool glow_view = game.race.playback_mode == 2 || game.race_menu.director ||
                                    (race_active_racer->destroyed && !race_split_screen);
             game.frame.skip_scene_draw = skip_scene_draw &&
                 (!glow_view || (ship_scene_classic && !game.frame.retain_picture));
@@ -661,6 +669,7 @@ static bool race_main(bool park, bool late)
             ship_game_race_view_effects(&game);
             ship_game_race_view_trails_draw(&game);
             ship_game_race_view_tail(&game, i);
+            if (game.race.retail_director) viewed->flags |= cockpit;
             ship_game_race_view_flush(&game);
             ship_scene_classic_live = false;
             /* Retail's frame work before its first draw (800eea44) usually
@@ -1285,6 +1294,7 @@ int machine_g_main(int argc, char **argv, const MachineLink *link)
         game.frame.skip_scene_ui = skip_scene_draw && !ship_scene_classic;
         game.frame.retain_picture = (ask.scene_flags & LINK_SCENE_RETAIN_PICTURE) != 0;
         game.frame.classic_pal = (ask.scene_flags & LINK_SCENE_CLASSIC_PAL) != 0;
+        game.race.director_clearance = (ask.race_demo & LINK_RACE_DIRECTOR_CLEARANCE) != 0;
         race_steps_requested = ask.race_steps;
         if (race_steps_requested > LINK_RACE_MAX_STEPS) abort();
         immediate_race_input = (ask.scene_flags & LINK_SCENE_EARLY_RACE) != 0;
@@ -1357,8 +1367,7 @@ int machine_g_main(int argc, char **argv, const MachineLink *link)
         capture_race = (ask.race_demo & LINK_RACE_CAPTURE) != 0;
         game.race_menu.save_status = ask.race_demo & (LINK_RACE_SAVE_READY | LINK_RACE_SAVED | LINK_RACE_SAVE_ERROR);
         if (!game.race_menu.save_status) game.race_menu.save_offered = false;
-        game.race_menu.director = (ask.race_demo & LINK_RACE_DIRECTOR) != 0;
-        game.race_menu.hide_hud = (ask.race_demo & LINK_RACE_HIDE_HUD) != 0;
+        race_view = ask.race_demo;
         game.race_menu.blind = (ask.race_demo & LINK_RACE_BLIND) != 0;
         game.race_menu.resume = ask.resume;
         game.race_menu.updates = 0;

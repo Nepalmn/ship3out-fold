@@ -33,6 +33,7 @@ typedef struct {
     TransformObject position, rotation;
     CircuitView views[CIRCUIT_VIEW_COUNT];
     ShipCameraBlend blend;
+    ShipDirectorBoom boom;
     ShipSoundTracking tracking[2];
     float basis[9];
     int16_t left, right, player_left, player_right;
@@ -290,7 +291,7 @@ typedef struct {
     uint16_t trackside_cameras;
     float trackside_rotation[SCENE_RACE_PLAYERS][9];
     ShipWatchCamera watch[SCENE_RACE_PLAYERS];
-    bool director;
+    bool director, retail_director, director_clearance;
     struct { uint32_t flags, effects; int32_t distance; uint8_t mask; } watch_cull[15];
 } ShipGameRace;
 #endif

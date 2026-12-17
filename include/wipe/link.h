@@ -627,6 +627,7 @@ enum {
     LINK_RACE_SAVE_READY = 128, LINK_RACE_SAVED = 256, LINK_RACE_SAVE_ERROR = 512,
     LINK_RACE_DIRECTOR = 1024,
     LINK_RACE_HIDE_HUD = 2048,
+    LINK_RACE_DIRECTOR_CLEARANCE = 4096, /* Only the Remastered pane can move off the authored path. */
 };
 
 #endif

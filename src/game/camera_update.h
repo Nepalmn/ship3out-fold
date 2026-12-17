@@ -6,6 +6,11 @@
 #include "sound_geometry.h"
 
 typedef struct {
+    int64_t time;
+    double pull, lens_scale;
+} ShipDirectorBoom;
+
+typedef struct {
     ShipCameraBlend *blend;             /* shared route/views, ships, selected and clock */
     const ShipCircuitResources *circuit;
     ShipSoundTracking *tracking;        /* actual ShipSoundGeometry.tracking[2] */
@@ -14,6 +19,7 @@ typedef struct {
     int32_t enabled;                    /* CircuitConfig.route_camera_gate */
     int32_t section_mode;               /* 801d1b80: exactly one is long walk */
     float *rotation;                   /* optional unquantized R eye matrix in 4.12 units */
+    ShipDirectorBoom *boom;            /* Remastered spectator only */
 } ShipCameraUpdate;
 
 /* 800f2ff4: route-mode selection, original primary/other sound column and
@@ -24,6 +30,6 @@ typedef struct {
  * be 0..CIRCUIT_VIEW_COUNT-1; reached route indices and all traversed section
  * owners must be backed.
  * Caller binds actual camera/object/full TransformObject and explicit GTE.
- * Original unused face scan is omitted; no face data contributes to outputs. */
+ * Only the optional director boom queries the circuit faces. */
 void ship_camera_update(ShipCameraUpdate *, ViewCamera *, const Racer *, Gte *);
 #endif

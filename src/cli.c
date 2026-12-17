@@ -503,8 +503,6 @@ static int parse(Cli *cli, Config *cfg, int argc, char **argv, Argument *setting
     }
     if (cli->decoupled && cfg->view.cell_count < 2) return error("--compare off requires multiple views");
     const bool solo_game = cfg->view.cell_count == 1 && cfg->view.machines[0] == MACHINE_G;
-    if (cli->race_view && !solo_game)
-        return error("--director-camera on and --hud off require a solo game view (--view l, c or r)");
     bool detached_request = false;
     for (size_t i = 0; i < count; ++i) {
         const Argument *a = &settings[i];

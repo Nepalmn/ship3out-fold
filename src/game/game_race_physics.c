@@ -821,7 +821,13 @@ void ship_game_race_frame_ships(ShipGame *game)
         if (!racer->local_view_slot) continue;
         racer->camera_left = racer_class_camera_left[racer_class_index];
         racer->camera_right = racer_class_camera_right[racer_class_index];
-        race_camera(game, racer);
+        if (race->retail_director) {
+            /* Override this call, not the racer's selected driving camera. */
+            if (race->camera_views[0].limit == -1) race->camera_views[0].limit = 0;
+            race_camera_trackside(game, racer, (ShipMotionStep){game->presentation_steps, 0});
+        } else {
+            race_camera(game, racer);
+        }
         race_pause_request(game, (int32_t)i);
     }
 }
@@ -1182,6 +1188,8 @@ static ShipWatchCamera *watch_camera(ShipGame *game, Racer *racer, ShipMotionSte
         .route_modes = race->camera_modes, .route_count = CIRCUIT_ROUTE_MODE_COUNT, .rotation = w->basis,
         .section_mode = game->frontend_result,
         .enabled = (int32_t)ship_asset_u32(race->config + offsetof(CircuitConfigWire, route_camera_gate))};
+    if (race->director_clearance) update.boom = &w->boom;
+    else w->boom = (ShipDirectorBoom){0};
     w->tracking[port].changed = 0;
     w->player_left = racer->camera_left;
     w->player_right = racer->camera_right;
@@ -1190,6 +1198,8 @@ static ShipWatchCamera *watch_camera(ShipGame *game, Racer *racer, ShipMotionSte
     ship_camera_update(&update, &w->camera, racer, &game->gte);
     w->left = racer->camera_left;
     w->right = racer->camera_right;
+    if (update.boom && w->boom.lens_scale < 1.0)
+        w->right = (int16_t)(w->left + lround((w->right - w->left) * w->boom.lens_scale));
     racer->camera_left = w->player_left;
     racer->camera_right = w->player_right;
     w->blend.route = NULL;

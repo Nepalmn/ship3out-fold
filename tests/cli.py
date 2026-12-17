@@ -109,8 +109,14 @@ class CliTests(unittest.TestCase):
             with self.subTest(args=args):
                 self.launch('--print-config', *args, status=2)
 
+    def test_race_view_controls(self):
+        for view in ('e', 'l', 'c', 'r', 'l,c', 'c,r', 'e,r', 'e,l,c,r', 'r,c,l,e'):
+            with self.subTest(view=view):
+                cfg = self.settings('--view', view, '--director-camera', 'on', '--hud', 'off')
+                self.assertEqual((cfg['director-camera'], cfg['hud']), ('on', 'off'))
+
     def test_view_constraints_before_activation(self):
-        for args in [('--hud', 'off'), ('--director-camera', 'on'), ('--sim-rate', '2x'),
+        for args in [('--sim-rate', '2x'),
                      ('--compare', 'off', '--record', 'out.dmo', '--sim-rate', '2x')]:
             with self.subTest(args=args):
                 command = ['--data-dir', self.profile, '--view', 'l,c', *args]

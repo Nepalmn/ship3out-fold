@@ -2891,8 +2891,9 @@ int main(int argc, char **argv)
     int r_machine = -1;
     for (unsigned c = 0; c < cfg.view.cell_count; c++)
         if (cfg.view.cells[c].r) r_machine = (int)cfg.view.cells[c].machine;
-    /* R and C use incompatible track banks. Only that combination needs a
-     * second producer. It mirrors requests, never input cursors or audio. */
+    /* Keep Legacy's scanout with Classic: R can move its director camera
+     * clear of walls. The second worker mirrors input, not cursors or sound.
+     * Its unused RGB buffer holds the window's Classic presentation. */
     const bool dual_scene = r_machine >= 0 && classic_cell >= 0;
     Machine *classic_output = &machines[count];
     const Machine *classic_picture = NULL;
@@ -2900,6 +2901,15 @@ int main(int argc, char **argv)
     int sim_machine = -1;
     for (int i = 0; i < count && sim_machine < 0; i++)
         if (machines[i].kind == MACHINE_G) sim_machine = i;
+#ifdef SHIP_PROCESSES
+    /* F8 can activate at any point. Keep R separate from any PAL picture
+     * the user sees or compares, even when Classic isn't displayed. */
+    const bool mirror_r = r_machine >= 0 && (dual_scene || (pair && !decoupled) ||
+        picture_on_view(&cfg.view, -1, sim_machine));
+#else
+    const bool mirror_r = false;
+#endif
+    Machine *const scene_source = mirror_r ? classic_output : sim_machine >= 0 ? &machines[sim_machine] : NULL;
     HeldPad held[HELD_PADS];
     unsigned held_n = 0;
     DecodedScene r_scene = { 0 };
@@ -3060,9 +3070,7 @@ int main(int argc, char **argv)
             return 1;
     classic_output->name = machine_name(MACHINE_G);
     classic_output->kind = MACHINE_G;
-    if (dual_scene) {
-        if (!start_machine(classic_output, exe, &cfg, true, "none", false)) return 1;
-    }
+    if (mirror_r && !start_machine(scene_source, exe, &cfg, true, "none", false)) return 1;
 
     music = cfg.music;
 
@@ -3731,7 +3739,7 @@ int main(int argc, char **argv)
             watch_stopping |= cancel_watch || (replay_host->entered && demo_over(watched, &replay_host->cursor));
         }
         if (!watched && last->phase != PHASE_RACE) race_view = race_view_defaults;
-        const bool race_hotkeys = solo_game && last->phase == PHASE_RACE && !last->halt &&
+        const bool race_hotkeys = last->phase == PHASE_RACE && !last->halt &&
             !(last->game_flags & LINK_GAME_RESULTS_MENU) && !capture.target.op && !capture_consumed;
         if ((watched && (watch_pressed & PAD_TRIANGLE)) || (race_hotkeys && hotkey[LINK_HOTKEY_REPLAY_CAMERA]))
             race_view ^= LINK_RACE_DIRECTOR;
@@ -4223,7 +4231,7 @@ int main(int argc, char **argv)
                                 .hold = pass && holding[i] && !release[i],
                                 .e_digital = i == e_machine ? e_digital : 0,
                                 .scene_distance = scene_capture && i == scene_machine ?
-                                    (use_classic && !dual_scene ? classic_distance : r_profile->draw_distance) : 0,
+                                    (use_classic ? classic_distance : mirror_r ? 0 : r_profile->draw_distance) : 0,
                                 .scene_picture = scene_picture,
                                 .scene_flags = (early_race ? LINK_SCENE_EARLY_RACE : 0) |
                                                (live_solo_r ? LINK_SCENE_EARLY_PAUSE : 0) |
@@ -4254,14 +4262,17 @@ int main(int argc, char **argv)
                 memcpy(ask.text, playing ? m->cursor.text : text, sizeof ask.text);
                 const bool enter = (ask.race_demo & LINK_RACE_ENTER) != 0;
                 const LinkRaceSetup *setup = watched ? demo_race_setup(watched) : race_setup;
-                const bool mirror = dual_scene && i == sim_machine;
+                const bool mirror = mirror_r && i == sim_machine;
                 for (unsigned copy = 0; copy <= (unsigned)mirror; copy++) {
-                    Machine *target = copy ? classic_output : m;
+                    Machine *target = copy ? scene_source : m;
                     if (copy) {
-                        ask.scene_distance = classic_distance;
+                        ask.scene_distance = r_profile->draw_distance;
+                        ask.scene_flags &= ~LINK_SCENE_CLASSIC_PAL;
                         ask.scene_picture = LINK_PICTURE_NONE;
                         ask.spu_state = 0;
                     }
+                    if (use_r && target == scene_source && (mirror_r || !picture_on_view(&cfg.view, -1, sim_machine)))
+                        ask.race_demo |= LINK_RACE_DIRECTOR_CLEARANCE;
                     if (ask.scene_distance == classic_distance && classic->fps == R_FPS_PAL)
                         ask.scene_flags |= LINK_SCENE_CLASSIC_PAL;
                     if (!io_full(target, &ask, sizeof ask, true) ||
@@ -4281,14 +4292,21 @@ int main(int argc, char **argv)
                     failed = true;
                     continue;
                 }
-                if (dual_scene && i == sim_machine) {
-                    const LinkFrame *a = &machines[i].last, *b = &classic_output->last;
+                if (mirror_r && i == sim_machine) {
+                    const LinkFrame *a = &machines[i].last, *b = &scene_source->last;
                     char error[160] = "worker reply or clock mismatch";
-                    if (!receive(classic_output, ROUTE_MUTE, playback, false) ||
+                    /* Different camera visibility changes GPU work within a
+                     * field. Match the input boundary (field and physics
+                     * sample), not the cost of drawing up to that boundary. */
+                    if (!receive(scene_source, ROUTE_MUTE, playback, false) ||
                         a->frame != b->frame || a->race_clock != b->race_clock ||
-                        a->instructions_lo != b->instructions_lo || a->instructions_hi != b->instructions_hi ||
-                        !scene_read(classic_scene, classic_output->scene, b->scene_bytes, sample_ns, error, sizeof error)) {
-                        log_printf(stderr, LOG_DIFFERENCE, "[C] %s at G frame %u\n", error, a->frame);
+                        a->race_tick != b->race_tick || a->physics_steps != b->physics_steps ||
+                        (dual_scene && !scene_read(classic_scene, machines[i].scene, a->scene_bytes,
+                                                   sample_ns, error, sizeof error))) {
+                        log_printf(stderr, LOG_DIFFERENCE,
+                                   "[G] %s: frame %u/%u, race %u/%u, sample %u/%u, steps %u/%u (R)\n",
+                                   error, a->frame, b->frame, a->race_clock, b->race_clock,
+                                   a->race_tick, b->race_tick, a->physics_steps, b->physics_steps);
                         failed = true;
                         running = false;
                         break;
@@ -4459,8 +4477,9 @@ int main(int argc, char **argv)
                 const uint64_t scene_ns = live_solo_r && f->pause_picture ? 0 : sample_ns;
                 char error[160] = "no scene section";
                 const uint64_t decode_start = profiling ? SDL_GetTicksNS() : 0;
+                f = &scene_source->last;
                 if (!f->scene_bytes ||
-                    !scene_read(&r_scene, machines[i].scene, f->scene_bytes, scene_ns, error, sizeof error)) {
+                    !scene_read(&r_scene, scene_source->scene, f->scene_bytes, scene_ns, error, sizeof error)) {
                     log_printf(stderr, LOG_DIFFERENCE, "[G] scene decode: %s at frame %u\n", error, f->frame);
                     running = false;
                     failed = true;
@@ -4470,7 +4489,7 @@ int main(int argc, char **argv)
                 r_trace_scene(&r_scene, f->race_clock); /* dev: */
                 const bool scene = r_scene.field.serial != 0;
                 r_fields[scene ? 1 : f->video ? 2 : 0]++;
-                if (f->picture == LINK_PICTURE_RGB) r_scene_rgb_bytes += (uint64_t)f->width * f->height * 3;
+                if (machines[i].last.picture == LINK_PICTURE_RGB) r_scene_rgb_bytes += (uint64_t)f->width * f->height * 3;
                 if (scene && !(r_scene.field.head.flags & SCENE_FIELD_UI) && f->width && f->height) {
                     race_source_w = (int)f->width;
                     race_source_h = (int)f->height;
@@ -5123,6 +5142,7 @@ int main(int argc, char **argv)
                 }
                 continue;
             }
+            m = scene_source;
             const bool scene = r_scene.field.serial != 0;
             const bool menu = scene && (r_scene.field.head.flags & SCENE_FIELD_UI);
             const bool video = !scene && m->last.video;
@@ -5228,7 +5248,7 @@ int main(int argc, char **argv)
                 if (solo_game && !playing && !record_legacy)
                     menu_touch_picture(&menu_touch.picture, cells[c], layout, &m->last, m->menu);
             }
-            if (advance && !race_sample && m->asked && m->last.frame != r_shot_frame && in_frames(shot_frames, shot_frame_n, m->last.frame)) {
+            if (advance && !race_sample && machines[r_machine].asked && m->last.frame != r_shot_frame && in_frames(shot_frames, shot_frame_n, m->last.frame)) {
                 r_shot_frame = m->last.frame;
                 if (!write_r_shot(r_gpu, shot_dir, m->last.frame)) shot_failed = true;
             }
@@ -5566,7 +5586,7 @@ int main(int argc, char **argv)
     for (int i = 0; i <= count; i++) {
         if (machines[i].thread) stop_thread(&machines[i], failed);
 #ifdef SHIP_PROCESSES
-        else if (i < count || dual_scene) stop_process(&machines[i], failed);
+        else if (i < count || mirror_r) stop_process(&machines[i], failed);
 #endif
         if (machines[i].texture) SDL_DestroyTexture(machines[i].texture);
         free(machines[i].rgb);

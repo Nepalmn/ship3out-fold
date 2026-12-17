@@ -111,10 +111,13 @@ Classic shows the original PAL pictures even for an 8× recording. For Stock PAL
 view, use `--record-legacy FILE`. For individual races, `--recording ask|auto|off`
 controls saving and `--recordings-dir DIR` chooses the folder.
 
-`--replay FILE` checks recorded pictures and exits after playback. In a single
-game view, `--director-camera on|off` and `--hud on|off` set the starting
-camera and HUD (defaults: off and on). F8 and F9 still work. If changing the
-picture, use `--no-verify` to skip picture checks, not input completion.
+`--replay FILE` checks recorded pictures and exits after playback.
+`--director-camera on|off` and `--hud on|off` set the starting camera and
+HUD (defaults: off and on) for all views. During a race, F8 switches the
+camera and F9 toggles the HUD across all panes. Emulator comparisons use
+the original trackside camera for the PAL pictures; only Remastered
+adjusts the shot to avoid walls. If changing the picture,
+use `--no-verify` to skip picture checks, not input completion.
 
 See [comparisons and captures](BUILDING.md#comparisons-and-captures).
 

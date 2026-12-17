@@ -536,16 +536,53 @@ static void count_finish(void)
     finishes += any;
 }
 
-/* --- dev: harness autopilot and snapshots (wipe/dev.h) ------------------- */
-#define DEV_PLAYER 0x8019be44u /* the primary racer: its ship is DAT_801d7038[it] */
-static uint32_t dev_bits;
-
-static void dev_poke(uint32_t addr, uint32_t v)
+static void poke(uint32_t addr, uint32_t v)
 {
     const uint32_t at = addr - 0x80000000u;
     if (addr < 0x80000000u || at + 4 > ram_size) abort();
     for (unsigned i = 0; i < 4; i++) ram[at + i] = (uint8_t)(v >> 8 * i);
 }
+
+/* SCES_028.45: override the call, not the stored driving camera or the
+ * recording mode. Change the draw branches before the interpreter fetches
+ * them. Each uses its original delay slot and skip destination. */
+#define VIEW_BEGIN_PC 0x80124054u
+#define VIEW_END_PC   0x801243a8u
+static uint32_t requested_view;
+static struct RaceView {
+    uint32_t active, flags_address, cockpit;
+} race_view;
+
+static void race_view_update(void)
+{
+    static const struct { uint32_t flag, pc, original, override; } sites[] = {
+        { LINK_RACE_DIRECTOR, 0x801237bc, 0x0040f809, 0x0c03cbfd }, /* jalr v0 -> jal 800f2ff4 */
+        { LINK_RACE_DIRECTOR, 0x801468e4, 0x1083000c, 0x1000000c }, /* replay exhaust glow */
+        { LINK_RACE_HIDE_HUD, 0x8012406c, 0x1460001b, 0x1000001b }, /* instruments */
+        { LINK_RACE_HIDE_HUD, 0x8012424c, 0x10620018, 0x10000018 }, /* lock and target marker */
+        { LINK_RACE_HIDE_HUD, 0x8012433c, 0x1060000a, 0x1000000a }, /* ship indicators */
+    };
+    const uint32_t changed = requested_view ^ race_view.active;
+    if (changed) {
+        for (size_t i = 0; i < sizeof sites / sizeof *sites; ++i) {
+            if (!(changed & sites[i].flag)) continue;
+            const bool enable = requested_view & sites[i].flag;
+            if (peek(sites[i].pc) != (enable ? sites[i].original : sites[i].override)) {
+                fprintf(stderr, "[E] unexpected race instruction at %08x\n", sites[i].pc);
+                abort();
+            }
+            poke(sites[i].pc, enable ? sites[i].override : sites[i].original);
+        }
+        race_view.active = requested_view;
+    }
+    /* Anchor the opening flyby to the grid, not a mid-race F8 press. */
+    if ((race_view.active & LINK_RACE_DIRECTOR) && peek(0x8017f9a0u) == UINT32_MAX)
+        poke(0x8017f9a0u, 0);
+}
+
+/* --- dev: harness autopilot and snapshots (wipe/dev.h) ------------------- */
+#define DEV_PLAYER 0x8019be44u /* the primary racer: its ship is DAT_801d7038[it] */
+static uint32_t dev_bits;
 
 /* At the top of a race update, port 0's ship holding nothing and not on
  * autopilot gets pickup 1 (`pickup`: its N); firing it is the game's own
@@ -566,11 +603,11 @@ static void dev_autopilot(void)
         for (unsigned i = 0; i < warp; i++) to = peek(to + DEV_SECTION_NEXT);
         if (from < 0x80000000u || to < 0x80000000u) abort();
         for (uint32_t c = 0; c < 12; c += 4) {
-            dev_poke(ship + DEV_SHIP_POSITION + c,
+            poke(ship + DEV_SHIP_POSITION + c,
                      peek(ship + DEV_SHIP_POSITION + c) + peek(to + DEV_SECTION_POSITION + c) - peek(from + DEV_SECTION_POSITION + c));
-            dev_poke(ship + DEV_SHIP_VELOCITY + c, 0);
+            poke(ship + DEV_SHIP_VELOCITY + c, 0);
         }
-        dev_poke(ship + DEV_SHIP_SECTION, to);
+        poke(ship + DEV_SHIP_SECTION, to);
     }
 }
 
@@ -583,9 +620,9 @@ static void dev_rescue(void)
     const uint32_t ship = ships + player * 364u;
     if (ship - 0x80000000u + 364u > ram_size || peek(ship + DEV_SHIP_HANDLER) != DEV_HANDLER_PLAYER) return;
     const uint32_t racer = DEV_RACERS + player * DEV_RACER_BYTES, at = ship - 0x80000000u;
-    dev_poke(ship + DEV_SHIP_HANDLER, DEV_HANDLER_RESCUE);
-    dev_poke(ship + DEV_SHIP_FLAGS, peek(ship + DEV_SHIP_FLAGS) | 1u);
-    dev_poke(ship + DEV_SHIP_TIMER, 500);
+    poke(ship + DEV_SHIP_HANDLER, DEV_HANDLER_RESCUE);
+    poke(ship + DEV_SHIP_FLAGS, peek(ship + DEV_SHIP_FLAGS) | 1u);
+    poke(ship + DEV_SHIP_TIMER, 500);
     ram[at + DEV_SHIP_THRUST] = ram[at + DEV_SHIP_THRUST + 1] = 0;
     ram[racer - 0x80000000u + DEV_RACER_STATE] = 2;
     ram[racer - 0x80000000u + DEV_RACER_RESCUE] = 0;
@@ -594,6 +631,7 @@ static void dev_rescue(void)
 
 typedef struct {
     void     *core;
+    struct RaceView view;
     size_t    size;
     uint32_t  bridge_pad, bridge_unplugged, served_frames, starts, restarts, start_frame, menu_clock;
     uint32_t  bridge_axes[2];
@@ -616,6 +654,7 @@ static void dev_save(unsigned slot)
         abort();
     }
     s->core = grown;
+    s->view = race_view;
     s->size = size;
     s->bridge_pad = bridge_pad;
     memcpy(s->bridge_axes, bridge_axes, sizeof bridge_axes);
@@ -645,6 +684,7 @@ static void dev_load(unsigned slot)
         fprintf(stderr, "[E] dev: cannot load snapshot %u\n", slot);
         abort();
     }
+    race_view = s->view;
     bridge_pad = s->bridge_pad;
     memcpy(bridge_axes, s->bridge_axes, sizeof bridge_axes);
     options_changed |= core_unplugged != s->bridge_unplugged;
@@ -682,6 +722,22 @@ static void at_pc(uint32_t pc, void *context)
     if (pc == QUEUE_PC) queued_loading[peek(QUEUE_HEAD) & 7] = peek(LOADING) != 0;
     if (pc == FLIP_PC) shown_loading = queued_loading[(peek(QUEUE_TAIL) + 1) & 7];
     if (semantic_run) semantic_guest_probe(pc, served_frames);
+    if (pc == SEM_PC_UPDATE) race_view_update();
+    if (race_view.active & LINK_RACE_DIRECTOR) {
+        /* Hide the cockpit only while this view draws. F8 must return
+         * to the player's chosen perspective, including internal view. */
+        if (pc == VIEW_BEGIN_PC) {
+            const unsigned ship = peek(peek(0x801a5840u) + 1) & 0xff;
+            if (ship >= SEM_GUEST_SHIP_COUNT) abort();
+            race_view.flags_address = peek(SHIP_ARRAY) + ship * SEM_GUEST_SHIP_BYTES + 0xe4;
+            const uint32_t flags = peek(race_view.flags_address);
+            race_view.cockpit = flags & 0x10004u;
+            if (race_view.cockpit) poke(race_view.flags_address, flags & ~0x10004u);
+        } else if (pc == VIEW_END_PC && race_view.cockpit) {
+            poke(race_view.flags_address, peek(race_view.flags_address) | race_view.cockpit);
+            race_view.cockpit = 0;
+        }
+    }
     /* dev: after the update's sample, as G grants after its own */
     if (pc == SEM_PC_UPDATE && (dev_bits & DEV_AUTOPILOT || DEV_PICKUP(dev_bits))) dev_autopilot();
     if (pc == SEM_PC_UPDATE && dev_bits & DEV_RESCUE) dev_rescue();
@@ -870,25 +926,14 @@ int main(int argc, char **argv)
         };
         semantic_guest_use(&source);
     }
-    if (semantic) {
-        /* The probes are breakpoints, and GooseStation's debug dispatcher
-         * forces the CPU to Interpreter while they are installed.  Include
-         * the controller poll so the input bridge is active too. */
+    if (core_set_pc_probe) {
+        /* The input bridge, race timing and view controls also need these
+         * probes outside semantic runs. GooseStation uses the interpreter. */
         static const uint32_t pcs[] = {
             SEM_PC_SESSION_ENTER, SEM_PC_START_SETUP, SEM_PC_START, SEM_PC_UPDATE, SEM_PC_SESSION_EXIT,
             CONTROLLER_POLL_PC, QUEUE_PC, FLIP_PC, SOUND_UPDATE_PC, PUT_DISP_ENV_PC,
+            VIEW_BEGIN_PC, VIEW_END_PC,
         };
-        core_set_pc_probe(at_pc, NULL, pcs, sizeof pcs / sizeof *pcs);
-    } else if (core_set_pc_probe) {
-        /* A non-semantic E run still needs the poll probe for the input
-         * bridge, the race start probes for the start a recording keeps,
-         * 8012324c for a restart's line, the display queue probes for the
-         * loading screen's pictures, and the sound update and 80123250 for
-         * `early` and `second`; the debug dispatcher forces the interpreter
-         * while they are installed. */
-        static const uint32_t pcs[] = { SEM_PC_SESSION_ENTER, SEM_PC_START_SETUP, SEM_PC_START,
-                                        CONTROLLER_POLL_PC, QUEUE_PC, FLIP_PC, SOUND_UPDATE_PC,
-                                        SEM_PC_UPDATE, PUT_DISP_ENV_PC };
         core_set_pc_probe(at_pc, NULL, pcs, sizeof pcs / sizeof *pcs);
     }
 
@@ -898,6 +943,11 @@ int main(int argc, char **argv)
     LinkAsk ask;
     while (!shutdown_requested && transfer(&ask, sizeof ask, false)) {
         held = ask.pad;
+        requested_view = ask.race_demo & (LINK_RACE_DIRECTOR | LINK_RACE_HIDE_HUD);
+        if (requested_view && !core_set_pc_probe) {
+            fprintf(stderr, "[E] director camera and HUD controls require a core with PC probes\n");
+            return 1;
+        }
         dev_bits = ask.dev;                                       /* dev: */
         if (ask.dev & (DEV_SAVE | DEV_LOAD) && DEV_SLOT(ask.dev) >= DEV_SLOTS) abort(); /* dev: */
         if (ask.dev & DEV_SAVE) dev_save(DEV_SLOT(ask.dev));     /* dev: */

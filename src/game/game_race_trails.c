@@ -587,7 +587,7 @@ static void race_trail_glow(ShipGame *game, const RacerResetBlock *block,
         delta[2] = (uint32_t)socket.vz - (uint32_t)pos.vz;
         offset = delta;
     }
-    const bool replay = race->playback_mode == 2 || race->director;
+    const bool replay = race->playback_mode == 2 || game->race_menu.director;
     const bool glow_view = replay || (race_active_racer->destroyed && !race_split_screen);
     const bool glow = glow_view && ship_racer_type_zero_mode_one(race_racers, index);
     const unsigned output = local && !replay && !(glow && ship_scene_classic) ? SHIP_FLARE_BOTH : SHIP_FLARE_CLASSIC;
@@ -595,7 +595,7 @@ static void race_trail_glow(ShipGame *game, const RacerResetBlock *block,
     /* scene_ship_exhaust recorded the other ships' nozzle fans. Even a
      * stock demo needs them when the director interpolates PAL pictures. */
     const bool replace = ship_scene_classic && !game->frame.classic_pal &&
-        (game->presentation_steps > 1 || race->director) &&
+        (game->presentation_steps > 1 || game->race_menu.director) &&
         (record_flare || (scene_trail_visible(race, index, race_active_racer->ship_index) &&
                           (!local || (replay && !(race_ships[index].flags & 0x10000)))));
     const uint8_t *first = game->renderer.packets;
@@ -694,7 +694,7 @@ void ship_game_race_scene_reflections(const ShipGame *game, ShipEffects *effects
 static void scene_ship_exhaust(ShipGame *game, unsigned viewed)
 {
     ShipGameRace *race = &game->race;
-    const bool replay = race->playback_mode == 2 || race->director;
+    const bool replay = race->playback_mode == 2 || game->race_menu.director;
     for (unsigned i = 0; i < game->entry.entrant_count; ++i) {
         const unsigned index = race->grid_order[i];
         const Ship *ship = &race_ships[index];
