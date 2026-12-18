@@ -165,6 +165,12 @@ Use `--compare off` to show multiple panes without comparing them. F7 cycles
 focus. Replay verification is separate: `--no-verify` skips picture checks
 against the recording, not comparisons between panes.
 
+In live comparisons, all views start with the same two memory cards. Only
+the first view saves changes to disk: `--view e,c` keeps Emulator saves,
+while `--view c,e` keeps Classic saves. Changing focus does not switch writers.
+After a successful memory card load, E defaults to Wipeout 3 in Single Race,
+just as it does after language selection.
+
 For emulator vs game comparisons, `screenshots/desync` holds the first
 frame of each disagreement (`e001-E.ppm`, `e001-G.ppm`, etc.). `index.txt`
 lists each episode's race frame and both machine frame numbers. The next

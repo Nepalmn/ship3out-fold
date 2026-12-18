@@ -37,6 +37,8 @@
 #define GAME_STATE  0x80194b90u
 #define PBP_INDEX   0x801e9808u
 #define FE_SCREEN   0x801757b0u
+#define FE_PAGES    0x801d1bd4u
+#define FE_TRACK_GROUP_CURSOR 0x28c0eu /* page 43, title.field_48 */
 #define FE_QUIT     0x801757a8u /* MainFeLoop's exit flag; frontend open clears it */
 #define COUNTDOWN   0x801d1b3cu /* CountdownState; its byte 2 (801d1b3e) is halt */
 #define RACE_MODE   0x801973ccu /* 1: live play, not a recorded one */
@@ -987,9 +989,17 @@ int main(int argc, char **argv)
             state_bytes = (uint32_t)spu_state_size();
         }
 
+        const bool loading_card = bridge_phase == PHASE_MENU && peek(FE_SCREEN) == 42;
         core_run();
 
         const LinkPhase phase = phase_of();
+        /* Successful boot load goes straight to the title, skipping the
+         * language menu rebuild that normally selects Wipeout 3 over Classic. */
+        if (loading_card && phase == PHASE_MENU && peek(FE_SCREEN) == 0) {
+            const uint32_t pages = peek(FE_PAGES) - 0x80000000u;
+            if (pages < ram_size - FE_TRACK_GROUP_CURSOR)
+                ram[pages + FE_TRACK_GROUP_CURSOR] = 0;
+        }
         if (phase == PHASE_RACE) count_finish();
         /* at_pc reads these during the next field's poll. */
         bridge_pad = held;
