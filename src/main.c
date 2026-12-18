@@ -2201,13 +2201,36 @@ static void dev_close(Dev *dev)
 /* --- end dev ------------------------------------------------------------- */
 
 static char replay_card[1024];
-static bool prepare_card_image(const char *path)
+/* E stages its own cards. Each non-writing G needs independent images too,
+ * so a save followed by a load works within that worker's session. */
+static char snapshot_dir[1024], snapshot_files[2][2][1070];
+
+static void remove_card_snapshots(void)
+{
+    for (unsigned worker = 0; worker < 2; ++worker)
+        for (unsigned slot = 0; slot < 2; ++slot)
+            if (*snapshot_files[worker][slot]) unlink(snapshot_files[worker][slot]);
+    rmdir(snapshot_dir);
+}
+
+static bool prepare_card_image(const char *path, unsigned slot, bool snapshot_game, bool snapshot_mirror)
 {
     uint8_t image[MC_SIZE];
-    if (access(path, F_OK) == 0) return mc_read(path, image);
-    if (errno != ENOENT) return false;
-    mc_format(image);
-    return mc_save(path, image);
+    if (access(path, F_OK) == 0) {
+        if (!mc_read(path, image)) return false;
+    } else {
+        if (errno != ENOENT) return false;
+        mc_format(image);
+        if (!mc_save(path, image)) return false;
+    }
+    for (unsigned worker = 0; worker < 2; ++worker) {
+        if (!(worker ? snapshot_mirror : snapshot_game)) continue;
+        char *copy = snapshot_files[worker][slot];
+        snprintf(copy, sizeof snapshot_files[worker][slot], "%s/%u-" SHIP_CARD_FILENAME,
+                 snapshot_dir, worker, slot + 1);
+        if (!mc_save(copy, image)) return false;
+    }
+    return true;
 }
 
 static char replay_card_file[sizeof replay_card + sizeof CARD_GAME_FILE];
@@ -2941,7 +2964,7 @@ int main(int argc, char **argv)
     if (*cfg.exe) setenv("SHIP3OUT_EXE", cfg.exe, 1);
     if (*cfg.core) setenv("SHIP3OUT_CORE", cfg.core, 1);
     setenv("SHIP3OUT_MUSIC", cfg.music ? "on" : "off", 1);
-    /* Demos use no real cards; live comparisons may read a snapshot in E but not commit it. */
+    /* Demos use no real cards. Live card ownership follows pane order, not the clock. */
     unsetenv("SHIP3OUT_CARD");
     unsetenv("SHIP3OUT_CARD_2");
     unsetenv("SHIP3OUT_CARD_AUTO");
@@ -2966,17 +2989,27 @@ int main(int argc, char **argv)
     }
     if (!play_path && !record_path) {
         config_local_directory(card_dir, sizeof card_dir, "memcard");
+        const bool e_writes = cfg.view.machines[cfg.view.cells[0].machine] == MACHINE_E;
+        const bool mirror_writes = mirror_r && cfg.view.cells[0].r;
+        const bool snapshot_game = (e_writes || mirror_writes) && sim_machine >= 0;
         bool available = SDL_CreateDirectory(card_dir);
+        if (available && (snapshot_game || mirror_r)) {
+            available = make_temp_directory(snapshot_dir, sizeof snapshot_dir);
+            if (available && atexit(remove_card_snapshots)) {
+                remove_card_snapshots();
+                available = false;
+            }
+        }
         for (unsigned slot = 0; available && slot < 2; ++slot) {
             snprintf(card_file[slot], sizeof card_file[slot], "%s/" SHIP_CARD_FILENAME, card_dir, slot + 1);
-            available = prepare_card_image(card_file[slot]);
+            available = prepare_card_image(card_file[slot], slot, snapshot_game, mirror_r && !mirror_writes);
         }
         if (available) {
-            if (game_only) {
-                card = card_file[0];
-                setenv("SHIP3OUT_CARD_2", card_file[1], 1);
+            if (sim_machine >= 0) {
+                card = snapshot_game ? snapshot_files[0][0] : card_file[0];
+                setenv("SHIP3OUT_CARD_2", snapshot_game ? snapshot_files[0][1] : card_file[1], 1);
             }
-            if (count == 1) setenv("SHIP3OUT_E_CARD_WRITE", "1", 1);
+            if (e_writes) setenv("SHIP3OUT_E_CARD_WRITE", "1", 1);
             setenv("SHIP3OUT_MEMCARDS", card_dir, 1);
         } else log_printf(stderr, LOG_WARNING, "%s: could not prepare the memory cards\n", card_dir);
     } else if (exact_playback && (card_state & DEMO_CARD_MASK)) {
@@ -3007,7 +3040,7 @@ int main(int argc, char **argv)
         music_seed = 0x12345678u ^ (SDL_rand_bits_r(&rng) & UINT16_MAX);
     }
     /* Native recordings reproduce the boot card policy as well as the input. */
-    if (capture_native || (exact_playback && (card_state & DEMO_CARD_AUTO)))
+    if (capture_native || (pair && card) || (exact_playback && (card_state & DEMO_CARD_AUTO)))
         setenv("SHIP3OUT_CARD_AUTO", "1", 1);
     if (rerecord) {
         recording = demo_rerecord(played);
@@ -3070,7 +3103,15 @@ int main(int argc, char **argv)
             return 1;
     classic_output->name = machine_name(MACHINE_G);
     classic_output->kind = MACHINE_G;
-    if (mirror_r && !start_machine(scene_source, exe, &cfg, true, "none", false)) return 1;
+    if (mirror_r) {
+        /* The primary G has inserted its cards before sending its hello. */
+        if (card && !exact_playback) {
+            const bool writes = cfg.view.cells[0].r;
+            setenv("SHIP3OUT_CARD", writes ? card_file[0] : snapshot_files[1][0], 1);
+            setenv("SHIP3OUT_CARD_2", writes ? card_file[1] : snapshot_files[1][1], 1);
+        }
+        if (!start_machine(scene_source, exe, &cfg, true, "none", false)) return 1;
+    }
 
     music = cfg.music;
 
