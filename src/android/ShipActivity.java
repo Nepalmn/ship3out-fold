@@ -49,6 +49,8 @@ public class ShipActivity extends SDLActivity {
     private Object rearArea;
     private Class<?> rearAreaClass;
     private boolean rearActive, rearStarting;
+    private int rearHeld;
+    private static final float REAR_MARGIN = 0.12f; /* Touches this close to an edge are ignored (grip). */
 
     private boolean innerScreen() {
         android.graphics.Rect b = getWindowManager().getCurrentWindowMetrics().getBounds();
@@ -93,6 +95,7 @@ public class ShipActivity extends SDLActivity {
         Log.i("ship3out", "rear: session state " + state);
         if (state == 0) {
             rearActive = rearStarting = false;
+            rearHeld = 0;
             rearButtons(0);
             return;
         }
@@ -122,6 +125,8 @@ public class ShipActivity extends SDLActivity {
             boolean swap = new java.io.File(getFilesDir(), "rear_swap.txt").exists();
             for (int i = 0; i < e.getPointerCount(); ++i) {
                 if (action == MotionEvent.ACTION_POINTER_UP && i == e.getActionIndex()) continue;
+                float nx = e.getX(i) / Math.max(1, v.getWidth()), ny = e.getY(i) / Math.max(1, v.getHeight());
+                if (nx < REAR_MARGIN || nx > 1 - REAR_MARGIN || ny < REAR_MARGIN || ny > 1 - REAR_MARGIN) continue;
                 boolean first = (wide ? e.getX(i) : e.getY(i)) / size < 0.5f;
                 /* The cover screen faces away: its first half is under the player's right fingers. */
                 bits |= first != swap ? REAR_R2 : REAR_L2;
@@ -130,11 +135,24 @@ public class ShipActivity extends SDLActivity {
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN)
             Log.i("ship3out", "rear: touch " + (int)e.getX(e.getActionIndex()) + "," + (int)e.getY(e.getActionIndex())
                   + " of " + v.getWidth() + "x" + v.getHeight() + " -> " + bits);
+        if ((bits & ~rearHeld) != 0) rearBuzz();
+        rearHeld = bits;
         rearButtons(bits | (rearActive ? REAR_ON : 0));
+    }
+
+    private void rearBuzz() {
+        try {
+            android.os.Vibrator vib = getSystemService(android.os.VibratorManager.class).getDefaultVibrator();
+            vib.vibrate(vib.hasAmplitudeControl() ? android.os.VibrationEffect.createOneShot(14, 60)
+                : android.os.VibrationEffect.createPredefined(android.os.VibrationEffect.EFFECT_TICK));
+        } catch (Throwable e) {
+            Log.i("ship3out", "rear: vibrate failed " + e);
+        }
     }
 
     private void stopRear() {
         rearButtons(0);
+        rearHeld = 0;
         if (!rearActive && !rearStarting) return;
         rearActive = rearStarting = false;
         try {
