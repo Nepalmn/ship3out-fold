@@ -41,6 +41,58 @@ public class ShipActivity extends SDLActivity {
     private static native void systemBack();
     private static native void displayFrame(long ageNs);
     private static native void rearButtons(int buttons);
+    private static native void flexFold(int top, int bottom);
+    private boolean flexListening;
+
+    /* Flex mode: listen to the fold posture; half-opened with a horizontal hinge
+     * puts the game above the hinge and the touch controls below it. */
+    private void startFlex() {
+        if (flexListening) return;
+        try {
+            Class<?> provider = Class.forName("androidx.window.extensions.WindowExtensionsProvider");
+            Object ext = provider.getMethod("getWindowExtensions").invoke(null);
+            Class<?> extClass = Class.forName("androidx.window.extensions.WindowExtensions");
+            Object layout = extClass.getMethod("getWindowLayoutComponent").invoke(ext);
+            if (layout == null) return;
+            Class<?> layoutClass = Class.forName("androidx.window.extensions.layout.WindowLayoutComponent");
+            Class<?> consumerClass = Class.forName("androidx.window.extensions.core.util.function.Consumer");
+            Object consumer = Proxy.newProxyInstance(consumerClass.getClassLoader(), new Class<?>[]{consumerClass},
+                (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "accept": flexLayout(args[0]); return null;
+                        case "hashCode": return System.identityHashCode(proxy);
+                        case "equals": return proxy == args[0];
+                        case "toString": return "ship3out flex";
+                    }
+                    return null;
+                });
+            layoutClass.getMethod("addWindowLayoutInfoListener", Context.class, consumerClass).invoke(layout, this, consumer);
+            flexListening = true;
+        } catch (Throwable e) {
+            Log.i("ship3out", "flex: unavailable " + e);
+        }
+    }
+
+    private void flexLayout(Object info) {
+        int top = 0, bottom = 0;
+        try {
+            java.util.List<?> features = (java.util.List<?>)info.getClass().getMethod("getDisplayFeatures").invoke(info);
+            Class<?> folding = Class.forName("androidx.window.extensions.layout.FoldingFeature");
+            for (Object f : features) {
+                if (!folding.isInstance(f)) continue;
+                int state = (Integer)folding.getMethod("getState").invoke(f);
+                android.graphics.Rect b = (android.graphics.Rect)folding.getMethod("getBounds").invoke(f);
+                Log.i("ship3out", "flex: fold state " + state + " bounds " + b);
+                if (state == 2 && b.width() > b.height()) {
+                    top = b.top;
+                    bottom = b.bottom;
+                }
+            }
+        } catch (Throwable e) {
+            Log.i("ship3out", "flex: layout failed " + e);
+        }
+        flexFold(top, bottom);
+    }
 
     /* Fold: dual-screen session (as the camera's dual preview) so the cover screen's
      * touch panel stays live while the game runs on the inner screen. The cover screen
@@ -165,6 +217,7 @@ public class ShipActivity extends SDLActivity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        startFlex();
         if (hasFocus) startRear();
     }
 
