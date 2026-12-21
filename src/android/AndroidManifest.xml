@@ -12,6 +12,7 @@
     <application android:label="Ship3out" android:icon="@mipmap/ic_launcher" android:appCategory="game"
         android:allowBackup="false" android:extractNativeLibs="true"
         android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
+        <uses-library android:name="androidx.window.extensions" android:required="false" />
 #if AUTO_UPDATE
         <provider android:name=".UpdatePackage" android:authorities="org.ship3out.game.update"
             android:exported="false" android:grantUriPermissions="true" />

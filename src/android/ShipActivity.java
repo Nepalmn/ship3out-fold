@@ -1,6 +1,13 @@
 package org.ship3out.game;
 
+import android.app.Activity;
 import android.app.AlertDialog;
+import android.graphics.Color;
+import android.util.Log;
+import android.view.MotionEvent;
+import android.view.View;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import android.content.Context;
 import android.content.Intent;
 import android.database.Cursor;
@@ -33,6 +40,128 @@ public class ShipActivity extends SDLActivity {
     private static native void imagePicked(int event, String path, String error, boolean zip);
     private static native void systemBack();
     private static native void displayFrame(long ageNs);
+    private static native void rearButtons(int buttons);
+
+    /* Fold: dual-screen session (as the camera's dual preview) so the cover screen's
+     * touch panel stays live while the game runs on the inner screen. The cover screen
+     * shows black; touching either half of it holds L2 or R2. */
+    private static final int REAR_L2 = 1, REAR_R2 = 2, REAR_ON = 4; /* REAR_ON: cover screen live, inner brake zones off. */
+    private Object rearArea;
+    private Class<?> rearAreaClass;
+    private boolean rearActive, rearStarting;
+
+    private boolean innerScreen() {
+        android.graphics.Rect b = getWindowManager().getCurrentWindowMetrics().getBounds();
+        float ratio = (float)b.width() / Math.max(1, b.height());
+        return ratio > 0.67f && ratio < 1.5f;
+    }
+
+    private void startRear() {
+        if (rearActive || rearStarting || Build.VERSION.SDK_INT < 31 || !innerScreen()) return;
+        try {
+            if (rearArea == null) {
+                Class<?> provider = Class.forName("androidx.window.extensions.WindowExtensionsProvider");
+                Object ext = provider.getMethod("getWindowExtensions").invoke(null);
+                Class<?> extClass = Class.forName("androidx.window.extensions.WindowExtensions");
+                int level = (Integer)extClass.getMethod("getVendorApiLevel").invoke(ext);
+                if (level < 3) { Log.i("ship3out", "rear: extensions level " + level); return; }
+                rearAreaClass = Class.forName("androidx.window.extensions.area.WindowAreaComponent");
+                rearArea = extClass.getMethod("getWindowAreaComponent").invoke(ext);
+                if (rearArea == null) return;
+            }
+            Class<?> consumerClass = Class.forName("androidx.window.extensions.core.util.function.Consumer");
+            Object consumer = Proxy.newProxyInstance(consumerClass.getClassLoader(), new Class<?>[]{consumerClass},
+                (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "accept": runOnUiThread(() -> rearState((Integer)args[0])); return null;
+                        case "hashCode": return System.identityHashCode(proxy);
+                        case "equals": return proxy == args[0];
+                        case "toString": return "ship3out rear";
+                    }
+                    return null;
+                });
+            rearStarting = true;
+            rearAreaClass.getMethod("startRearDisplayPresentationSession", Activity.class, consumerClass)
+                .invoke(rearArea, this, consumer);
+        } catch (Throwable e) {
+            rearStarting = false;
+            Log.i("ship3out", "rear: unavailable " + e);
+        }
+    }
+
+    private void rearState(int state) {
+        Log.i("ship3out", "rear: session state " + state);
+        if (state == 0) {
+            rearActive = rearStarting = false;
+            rearButtons(0);
+            return;
+        }
+        if (rearActive) return;
+        rearActive = true;
+        rearStarting = false;
+        rearButtons(REAR_ON);
+        try {
+            Object presentation = rearAreaClass.getMethod("getRearDisplayPresentation").invoke(rearArea);
+            Class<?> pc = Class.forName("androidx.window.extensions.area.ExtensionWindowAreaPresentation");
+            Context ctx = (Context)pc.getMethod("getPresentationContext").invoke(presentation);
+            View pad = new View(ctx);
+            pad.setBackgroundColor(Color.BLACK);
+            pad.setKeepScreenOn(true);
+            pad.setOnTouchListener((v, e) -> { rearTouch(v, e); return true; });
+            pc.getMethod("setPresentationView", View.class).invoke(presentation, pad);
+        } catch (Throwable e) {
+            Log.i("ship3out", "rear: presentation failed " + e);
+        }
+    }
+
+    private void rearTouch(View v, MotionEvent e) {
+        int action = e.getActionMasked(), bits = 0;
+        if (action != MotionEvent.ACTION_UP && action != MotionEvent.ACTION_CANCEL) {
+            boolean wide = v.getWidth() >= v.getHeight();
+            float size = Math.max(1, wide ? v.getWidth() : v.getHeight());
+            boolean swap = new java.io.File(getFilesDir(), "rear_swap.txt").exists();
+            for (int i = 0; i < e.getPointerCount(); ++i) {
+                if (action == MotionEvent.ACTION_POINTER_UP && i == e.getActionIndex()) continue;
+                boolean first = (wide ? e.getX(i) : e.getY(i)) / size < 0.5f;
+                /* The cover screen faces away: its first half is under the player's right fingers. */
+                bits |= first != swap ? REAR_R2 : REAR_L2;
+            }
+        }
+        if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN)
+            Log.i("ship3out", "rear: touch " + (int)e.getX(e.getActionIndex()) + "," + (int)e.getY(e.getActionIndex())
+                  + " of " + v.getWidth() + "x" + v.getHeight() + " -> " + bits);
+        rearButtons(bits | (rearActive ? REAR_ON : 0));
+    }
+
+    private void stopRear() {
+        rearButtons(0);
+        if (!rearActive && !rearStarting) return;
+        rearActive = rearStarting = false;
+        try {
+            rearAreaClass.getMethod("endRearDisplayPresentationSession").invoke(rearArea);
+        } catch (Throwable e) {
+            Log.i("ship3out", "rear: end failed " + e);
+        }
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) startRear();
+    }
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration config) {
+        super.onConfigurationChanged(config);
+        if (innerScreen()) startRear();
+        else if (rearActive) stopRear();
+    }
+
+    @Override
+    protected void onPause() {
+        stopRear();
+        super.onPause();
+    }
 
     @Override
     protected SDLSurface createSDLSurface(Context context) {

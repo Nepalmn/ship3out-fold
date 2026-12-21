@@ -2,6 +2,24 @@
 #include "wipe/pad.h"
 #include <float.h>
 
+/* Fold cover screen (ShipActivity.rearButtons): bit 0 = L2, bit 1 = R2. */
+static SDL_AtomicInt rear_buttons;
+#ifdef __ANDROID__
+#include <jni.h>
+JNIEXPORT void JNICALL Java_org_ship3out_game_ShipActivity_rearButtons(JNIEnv *env, jclass activity, jint buttons)
+{
+    (void)env;
+    (void)activity;
+    SDL_SetAtomicInt(&rear_buttons, buttons);
+}
+#endif
+
+static uint16_t rear_pad(void)
+{
+    const int bits = SDL_GetAtomicInt(&rear_buttons);
+    return (bits & 1 ? PAD_L2 : 0) | (bits & 2 ? PAD_R2 : 0);
+}
+
 enum { DIRECTIONS = PAD_UP | PAD_DOWN | PAD_LEFT | PAD_RIGHT };
 /* Positions in a 540-unit landscape height, inset from the safe edges. */
 enum { STEER, CONFIRM, BACK, PLAY, START, BRAKE_L, BRAKE_R, BOOST, FIRE, THROTTLE, VIEW, REAR, DROP, DELETE };
@@ -174,7 +192,7 @@ void touch_pad_event(TouchPad *pad, const SDL_TouchFingerEvent *event)
     if (event->type == SDL_EVENT_FINGER_DOWN) {
         if (finger) return;
         const TouchControl *control = pad->visible ? control_at(pad, point) : NULL;
-        if (pad->visible && !control && pad->brake_zones)
+        if (pad->visible && !control && pad->brake_zones && !(SDL_GetAtomicInt(&rear_buttons) & 4))
             control = &pad->zones[point.x < pad->safe.x + pad->safe.w * 0.5f ? 0 : 1];
         if (pad->visible && !control) return;
         const bool tap = !pad->visible && alone;
@@ -242,11 +260,12 @@ static SDL_FPoint stick(const TouchFinger *finger)
 
 TouchSample touch_pad_sample(TouchPad *pad)
 {
-    if (!pad->visible) return (TouchSample){0};
+    if (!pad->visible) return (TouchSample){.buttons = pad->menu ? 0 : rear_pad()};
     /* Releasing the stick centers it; it does not change the controller type. */
     TouchSample sample = {.buttons = pad->pressed, .axes = pad->digital ? 0 : 0x80808080u};
     pad->pressed = 0;
     if (pad->throttle_on && !pad->menu) sample.buttons |= PAD_CROSS;
+    if (!pad->menu) sample.buttons |= rear_pad();
     for (unsigned i = 0; i < TOUCH_FINGERS; ++i) {
         const TouchFinger *finger = &pad->fingers[i];
         if (!finger->active || !finger->control) continue;
