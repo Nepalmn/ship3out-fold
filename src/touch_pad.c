@@ -83,10 +83,11 @@ void touch_pad_configure(TouchPad *pad, int width, int height, SDL_Rect safe, fl
     const float radius = 24 * display_scale;
     const float s = pad->scale = SDL_max(layout, radius / 27);
     if (layout <= 0) return;
+    /* Fold open (near-square): pull the controls toward the centre and up, away from the grip. */
+    const bool square = height > 0 && (float)width / height < 1.5f && (float)width / height > 0.67f;
+    const float inset = square ? safe.w * 0.10f : 0, lift = square ? safe.h * 0.08f : 0;
     const float left = (float)safe.x, right = (float)(safe.x + safe.w), top = (float)safe.y,
-        bottom = (float)(safe.y + safe.h), center = left + safe.w * 0.5f;
-    /* Fold open (near-square): pull the controls toward the centre, away from the grip. */
-    const float inset = height > 0 && (float)width / height < 1.5f && (float)width / height > 0.67f ? safe.w * 0.10f : 0;
+        bottom = (float)(safe.y + safe.h) - lift, center = left + safe.w * 0.5f;
     const float left_controls = left - 16*s + inset, right_controls = right + 16*s - inset;
     pad->controls[pad->count++] = (TouchControl){{left_controls + 103*s, bottom - 105*s}, 65*s, 0, STEER};
     if (menu) {
