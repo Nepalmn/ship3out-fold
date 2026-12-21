@@ -4,7 +4,7 @@ An unofficial build of **Ship3out** with extra touch controls for Samsung Galaxy
 
 ## Where it comes from
 
-- **Ship3out** is a native port of *WipEout 3 Special Edition* (PS1), made by hueponik and contributors:
+- **Ship3out** is an unofficial reconstruction (decomp) of *WipEout 3 Special Edition* (PS1) for modern platforms, made by hueponik and contributors:
   - Official source and releases: https://codeberg.org/hueponik/ship3out
   - GitHub mirror: https://github.com/KClough/ship3out
 - **Source of this build: https://github.com/Nepalmn/ship3out-fold** (branch `fold`).
