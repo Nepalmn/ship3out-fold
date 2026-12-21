@@ -57,6 +57,9 @@ void touch_pad_configure(TouchPad *pad, int width, int height, SDL_Rect safe, fl
     pad->menu = menu;
     pad->digital = digital;
     pad->count = 0;
+    pad->brake_zones = !menu && height > 0 && (float)width / height < 1.5f && (float)width / height > 0.67f;
+    pad->zones[0] = (TouchControl){{0, 0}, 0, PAD_L2, BRAKE_L};
+    pad->zones[1] = (TouchControl){{0, 0}, 0, PAD_R2, BRAKE_R};
     const float layout = SDL_min(safe.h / 540.0f, safe.w / 780.0f);
     const float radius = 24 * display_scale;
     const float s = pad->scale = SDL_max(layout, radius / 27);
@@ -170,6 +173,8 @@ void touch_pad_event(TouchPad *pad, const SDL_TouchFingerEvent *event)
     if (event->type == SDL_EVENT_FINGER_DOWN) {
         if (finger) return;
         const TouchControl *control = pad->visible ? control_at(pad, point) : NULL;
+        if (pad->visible && !control && pad->brake_zones)
+            control = &pad->zones[point.x < pad->safe.x + pad->safe.w * 0.5f ? 0 : 1];
         if (pad->visible && !control) return;
         const bool tap = !pad->visible && alone;
         if (!tap) {

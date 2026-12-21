@@ -24,6 +24,9 @@ typedef struct {
 
 typedef struct {
     TouchControl controls[TOUCH_CONTROLS];
+    /* Fold: unfolded, near-square screen in a race -> any touch off a control is L2 (left half) or R2 (right half). */
+    TouchControl zones[2];
+    bool brake_zones;
     TouchFinger fingers[TOUCH_FINGERS];
     SDL_Rect safe;
     SDL_FPoint tap_at;
