@@ -154,6 +154,7 @@ static void compact_controls(void)
                 /* A finger landing off-center still hits the intended button. */
                 tap(&pad, control->center.x, control->center.y + 17 * scale, 100 + i * 60);
                 assert(touch_pad_sample(&pad).buttons == control->button);
+                pad.throttle_on = false; /* The throttle toggles; switch it back off. */
                 assert(control->radius >= 24 * scale);
                 assert(control->center.x - control->radius >= safe.x && control->center.x + control->radius <= w);
             }

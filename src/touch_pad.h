@@ -27,6 +27,7 @@ typedef struct {
     /* Fold: unfolded, near-square screen in a race -> any touch off a control is L2 (left half) or R2 (right half). */
     TouchControl zones[2];
     bool brake_zones;
+    bool throttle_on; /* Throttle is a toggle: tap on, tap off. */
     TouchFinger fingers[TOUCH_FINGERS];
     SDL_Rect safe;
     SDL_FPoint tap_at;

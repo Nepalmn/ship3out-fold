@@ -11,6 +11,7 @@ void touch_pad_cancel(TouchPad *pad)
     SDL_zeroa(pad->fingers);
     pad->pressed = 0;
     pad->taps = 0;
+    pad->throttle_on = false;
 }
 
 static void set_visible(TouchPad *pad, bool visible)
@@ -183,6 +184,10 @@ void touch_pad_event(TouchPad *pad, const SDL_TouchFingerEvent *event)
         }
         if (!free_slot) return;
         if (steering && control == &pad->controls[0]) control = NULL;
+        if (control && control->icon == THROTTLE) {
+            pad->throttle_on = !pad->throttle_on;
+            control = NULL;
+        }
         *free_slot = (TouchFinger){.device = event->touchID, .id = event->fingerID, .down = point, .at = point,
             .since = event->timestamp, .control = control, .active = true, .tap = tap};
         if (control && control->button) pad->pressed |= control->button;
@@ -241,6 +246,7 @@ TouchSample touch_pad_sample(TouchPad *pad)
     /* Releasing the stick centers it; it does not change the controller type. */
     TouchSample sample = {.buttons = pad->pressed, .axes = pad->digital ? 0 : 0x80808080u};
     pad->pressed = 0;
+    if (pad->throttle_on && !pad->menu) sample.buttons |= PAD_CROSS;
     for (unsigned i = 0; i < TOUCH_FINGERS; ++i) {
         const TouchFinger *finger = &pad->fingers[i];
         if (!finger->active || !finger->control) continue;
@@ -325,7 +331,7 @@ void touch_pad_draw(const TouchPad *pad, SDL_Renderer *renderer)
     const SDL_FColor light = {0.93f, 0.99f, 1.0f, 0.30f}, ice = {0.53f, 0.89f, 1.0f, 0.30f},
         gold = {1.0f, 0.82f, 0.52f, 0.30f};
     const TouchFinger *steer = NULL;
-    uint16_t held = pad->pressed;
+    uint16_t held = pad->pressed | (pad->throttle_on && !pad->menu ? PAD_CROSS : 0);
     for (unsigned i = 0; i < TOUCH_FINGERS; ++i) {
         const TouchFinger *f = &pad->fingers[i];
         if (!f->active || !f->control) continue;
